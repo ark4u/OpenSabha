@@ -316,6 +316,16 @@ class AttendanceEntry:
 
 
 @dataclass(frozen=True)
+class AttendanceDayCount:
+    """One Sitting's signed (`S`) and not-signed (`NS`) counts in sansad.in's
+    MonthWise summary (`api_ls/member/getMemberAttendanceMonthWise`). Entries coded
+    `NS@` or `NR` are excluded from both counts."""
+
+    present: int
+    absent: int
+
+
+@dataclass(frozen=True)
 class VacantConstituency:
     state: str
     constituency: str
@@ -698,6 +708,14 @@ class SourceClient:
         }
         fetched = self._get_json("/api_ls/member/getMemberAttendanceDateWise", params, keep=ATTENDANCE_FIELDS)
         return Fetched(fetched.url, fetched.fetched_at, _parse_attendance(fetched.url, fetched.value))
+
+    def attendance_session_counts(self, session: int) -> Fetched[dict[date, AttendanceDayCount]]:
+        """Per-Sitting signed (`S`) and not-signed (`NS`) counts for one Session of the
+        18th Lok Sabha, from sansad.in's MonthWise summary. Entries coded `NS@` or `NR`
+        are excluded from both counts."""
+        params: dict[str, str | int] = {"loksabha": LOK_SABHA, "session": session, "locale": "en"}
+        fetched = self._get_json("/api_ls/member/getMemberAttendanceMonthWise", params)
+        return Fetched(fetched.url, fetched.fetched_at, _parse_attendance_session_counts(fetched.url, fetched.value))
 
     def vacant_constituencies(self) -> Fetched[list[VacantConstituency]]:
         """The 18th Lok Sabha's Constituencies that have no Member at present."""
@@ -1106,6 +1124,31 @@ def _parse_attendance(url: str, data: Any) -> list[AttendanceEntry]:
         if existing is not entry and existing != entry:
             raise ShapeChanged(url, f"Member {mpsno} is listed twice with different codes")
     return list(entries.values())
+
+
+def _parse_attendance_session_counts(url: str, data: Any) -> dict[date, AttendanceDayCount]:
+    if not isinstance(data, list):
+        raise ShapeChanged(url, "expected a list of daily attendance counts")
+    counts: dict[date, AttendanceDayCount] = {}
+    for item in data:
+        if type(item) is not dict:
+            raise ShapeChanged(url, f"an attendance count entry is not an object: {_brief(item)}")
+        raw_date = item.get("dateOfAttendance")
+        present = item.get("presentCount")
+        absent = item.get("absentCount")
+        if type(raw_date) is not str or type(present) is not int or type(absent) is not int:
+            raise ShapeChanged(url, f"an attendance count entry lacks a field the loader reads: {_brief(item)}")
+        try:
+            day = datetime.strptime(raw_date, "%Y-%m-%d").date()
+        except ValueError as e:
+            raise ShapeChanged(url, f"an attendance count date is not yyyy-mm-dd: {raw_date!r}") from e
+        if present < 0 or absent < 0:
+            raise ShapeChanged(url, f"Sitting {day} has a negative attendance count: {present}, {absent}")
+        entry = AttendanceDayCount(present, absent)
+        existing = counts.setdefault(day, entry)
+        if existing != entry:
+            raise ShapeChanged(url, f"Sitting {day} is listed twice with different attendance counts")
+    return counts
 
 
 def _parse_vacant_constituencies(url: str, data: Any) -> list[VacantConstituency]:
