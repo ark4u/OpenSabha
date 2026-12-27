@@ -34,6 +34,21 @@ The past-papers step, in the daily refresh, reads each older Sitting whose paper
 
 A paper found on the first read of its day, after the day, is *found late*: it may have been out for days or years, so its first-seen time is not shown. That is every back-filled paper, and the papers of the look-back week on the very first run.
 
+## What each offices run reads
+
+The offices step, in the daily refresh, always reads the Council of Ministers list (1 request) and the 3 Office pages (Speaker, Deputy Speaker, Leader of the Opposition; 3 requests). It reads a holder's position history (`positionHeld` / `position-held`) only if any of these holds:
+
+- no `position_held/` `record_source` entry is stored for them (first run, new Member, or new Rajya Sabha Minister);
+- they were added, removed, or changed rank in the Council of Ministers relative to their stored open ministerial Offices;
+- their Member `sitting` status changed since their history was last read;
+- their stored `position_held/` `record_source` row is 7 or more days old (`OFFICES_RECHECK`), by date in IST.
+
+Other holders keep their stored `office` and `office_ministry` rows intact. So a normal daily run makes 4 requests instead of 559, and a silent Secretariat edit is picked up within a week on the automatic weekly sweep. To read every holder's position history at once, whenever it was last read:
+
+```sh
+python -m doge.loader --all-offices offices
+```
+
 ## What each questions run reads
 
 The questions step runs in the daily refresh only. It decides for itself what a run reads, by the calendar the sessions step loaded earlier in the same refresh, so the scheduler needs no calendar of its own:

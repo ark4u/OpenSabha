@@ -69,6 +69,15 @@ def debate_dates_source(session: int) -> str:
     return f"debate_dates/{session}"
 
 
+def positions_held_source(house: str, number: int) -> str:
+    """Each holder's position history is read on its own, so each has its own row."""
+    return f"{POSITIONS_HELD_SOURCES}{house}/{number}"
+
+
+# All the holders' position histories: the prefix every positions_held_source shares.
+POSITIONS_HELD_SOURCES = "position_held/"
+
+
 def attendance_source(day: date) -> str:
     """Each Sitting's attendance is read on its own, so each has its own row."""
     return f"attendance/{day.isoformat()}"
