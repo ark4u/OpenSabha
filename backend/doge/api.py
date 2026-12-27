@@ -4,14 +4,16 @@ database for the web app (ADR 0005), and it takes "now" from an injected clock."
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, Header, HTTPException, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from sqlalchemy import ColumnElement, Connection, Engine, Select, Subquery, and_, case, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import distinct_on
@@ -776,6 +778,8 @@ class BillMoved(BaseModel):
 
 def create_app(engine: Engine, clock: Clock) -> FastAPI:
     app = FastAPI(title="DOGE read API")
+    # It leaves JPEG, PNG and WebP bodies, the photos, as they are.
+    app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
 
     @app.get("/today")
     def get_today() -> Today:
@@ -1215,7 +1219,7 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
         )
 
     @app.get("/people/{slug}/photo")
-    def get_photo(slug: str) -> Response:
+    def get_photo(slug: str, if_none_match: Annotated[list[str] | None, Header()] = None) -> Response:
         with engine.connect() as connection:
             row = connection.execute(
                 select(photo.c.media_type, photo.c.content)
@@ -1224,7 +1228,11 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
             ).first()
         if row is None:
             raise HTTPException(404, "No photo")
-        return Response(content=row.content, media_type=row.media_type)
+        etag = f'"{hashlib.sha256(row.content).hexdigest()[:32]}"'
+        headers = {"ETag": etag, "Cache-Control": "public, max-age=86400"}
+        if _names_etag(if_none_match or [], etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=row.content, media_type=row.media_type, headers=headers)
 
     @app.get("/ministries")
     def get_ministries() -> Ministries:
@@ -1324,6 +1332,12 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
         return {"status": "ok"}
 
     return app
+
+
+def _names_etag(if_none_match: Sequence[str], etag: str) -> bool:
+    """Whether a request's If-None-Match headers name the ETag, or any at all with `*`. A weak
+    ETag (`W/"..."`) counts as its strong one, as RFC 9110 has it for this header."""
+    return any(value.strip() == "*" or etag in re.findall(r'"[^"]*"', value) for value in if_none_match)
 
 
 # The papers every Sitting day has: its List of Business, and the Bulletins Part I (the

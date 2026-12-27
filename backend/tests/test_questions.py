@@ -15,7 +15,9 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
+from doge.api import create_app
 from tests.conftest import FETCHED, Site, empty_database, recorded
 
 MANI_A = "/members/5814-dharmapuri-tamil-nadu"
@@ -321,3 +323,19 @@ def test_a_question_links_the_official_question_and_answer_and_shows_only_its_su
 
 def test_an_unknown_question_is_not_found(site: Site) -> None:
     site.get("/questions/8-unstarred-99999", FETCHED, status=404)
+
+
+def test_a_busy_ministry_page_is_sent_at_a_fraction_of_its_size(site: Site) -> None:
+    # A Session in which it answered 451 Questions.
+    client = TestClient(create_app(site.engine, FETCHED))
+    path = "/ministries/health-and-family-welfare?session=7"
+
+    plain = client.get(path, headers={"Accept-Encoding": "identity"})
+    zipped = client.get(path, headers={"Accept-Encoding": "gzip"})
+
+    assert zipped.json() == plain.json()
+    before, after = int(plain.headers["content-length"]), int(zipped.headers["content-length"])
+    assert before > 150_000
+    assert after < before / 5
+    # On slow 3G, 400 kbit/s, that is over 2 seconds less to transfer.
+    assert (before - after) * 8 / 400_000 > 2
