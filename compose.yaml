@@ -37,7 +37,16 @@ services:
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      # A bare socket, because importing urllib.request costs far more than the request itself.
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import socket, sys
+          with socket.create_connection(("127.0.0.1", 8000), timeout=4) as s:
+              s.sendall(b"GET /health HTTP/1.0\r\n\r\n")
+              sys.exit(b" 200 " not in s.recv(16))
       <<: *check-timing
 
   web:

@@ -13,6 +13,8 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
 COPY doge ./doge
 COPY migrations ./migrations
+# UV_COMPILE_BYTECODE covers only .venv, and the doge user cannot write .pyc files here at run time.
+RUN python -m compileall -q doge migrations
 ENV PATH="/app/.venv/bin:$PATH"
 
 RUN useradd --system --no-create-home doge
