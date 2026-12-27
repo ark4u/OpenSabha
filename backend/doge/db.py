@@ -16,6 +16,7 @@ from sqlalchemy import (
     Engine,
     ForeignKey,
     Identity,
+    Index,
     Integer,
     LargeBinary,
     MetaData,
@@ -24,6 +25,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     create_engine,
+    text,
 )
 
 metadata = MetaData()
@@ -338,6 +340,10 @@ bill = Table(
     UniqueConstraint("house", "number", "year"),
     CheckConstraint("house IN ('LS', 'RS')", name="bill_house"),
     CheckConstraint("kind IN ('government', 'private_member')", name="bill_kind"),
+    Index("bill_ministry", "ministry_id"),
+    Index("bill_in_charge_person", "in_charge_person_id"),
+    Index("bill_introduced_date", "introduced_date"),
+    Index("bill_passed_lok_sabha_date", "passed_lok_sabha_date"),
 )
 
 # The official texts and papers a Bill's entry links to (doge.sansad.BillDocument).
@@ -385,6 +391,7 @@ question = Table(
     Column("fetched_at", DateTime(timezone=True), nullable=False),
     UniqueConstraint("lok_sabha", "session", "type", "number"),
     CheckConstraint("type IN ('STARRED', 'UNSTARRED')", name="question_type"),
+    Index("question_ministry_session", "lok_sabha", "ministry_id", "session", text("answer_date DESC")),
 )
 
 # Every Member who asked a Question, matched by their official number: the Member whose
