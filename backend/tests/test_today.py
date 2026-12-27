@@ -9,12 +9,14 @@ loading the papers then, as the refresh would have.
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, delete, select
 
 from doge import loader
+from doge.db import day_papers_source, record_source, sitting_day
 from doge.loader import load_live_video, load_past_papers, load_papers, load_sessions
 from doge.sansad import SavedResponse, ShapeChanged
 from tests.conftest import (
@@ -478,6 +480,24 @@ def test_the_frequent_refresh_loads_papers_only_on_sitting_days(
     assert capsys.readouterr().out == "Loaded 0 day papers and uncorrected debates seen for the first time.\n"
     papers = site.get("/today", at("2026-12-21 09:30"))["papers"]
     assert papers == nothing_seen("2026-12-21", "2026-12-21T09:15:00+05:30", "2026-12-21T09:15:00+05:30")
+
+
+def test_a_run_that_loads_the_calendar_reads_the_papers_of_the_new_one(
+    engine: Engine, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calendar_loaded(engine)
+    # The calendar loaded earlier does not have the day after.
+    with engine.begin() as connection:
+        connection.execute(delete(sitting_day).where(sitting_day.c.date == date(2026, 12, 22)))
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("DOGE_FIXED_NOW", "2026-12-21T09:15:00+05:30")
+    files = [CALENDAR, *(f"debate-dates-session-{n}-2026-12-18.json" for n in range(1, 10)), PAPERS]
+
+    loader.main(["--sitting-days-only", "sessions", "papers", *(f"--replay={FIXTURES / name}" for name in files)])
+
+    with engine.connect() as connection:
+        read = set(connection.execute(select(record_source.c.record_type)).scalars())
+    assert day_papers_source(date(2026, 12, 22)) in read
 
 
 def test_loading_again_replaces_the_calendar_and_its_date(engine: Engine) -> None:

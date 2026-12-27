@@ -14,10 +14,11 @@ import logging
 from functools import cache
 from typing import Any
 
+import psycopg
 import pytest
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, text
 
-from doge.db import member, raw_response
+from doge.db import member, question, raw_response
 from doge.loader import load_questions
 from doge.sansad import FetchFailed, SavedResponse, ShapeChanged
 from tests.conftest import FETCHED, FIXTURES, QUESTIONS, Site, at, recorded
@@ -166,6 +167,36 @@ def test_an_answer_that_cannot_be_trusted_fails_loudly_and_keeps_the_questions_l
         load(engine, site, answer(MANI_A, saved_list(MANI_A), session=9), clock="2026-12-22 06:00")
 
     assert site.get(DHARMAPURI, FETCHED) == before
+
+
+def test_a_write_that_fails_part_way_keeps_the_questions_loaded(engine: Engine) -> None:
+    site = recorded(engine)
+    load(engine, site, answer(MANI_A, saved_list(MANI_A)))
+    before = site.get(DHARMAPURI, FETCHED), site.get(JOINT, FETCHED)
+    # The database refuses the askers, once the old Questions are deleted and the new ones added.
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE question_asker ADD CONSTRAINT refused CHECK (member_id < 0) NOT VALID"))
+
+    with pytest.raises(psycopg.errors.CheckViolation, match="refused"):
+        load(engine, site, answer(MANI_A, saved_list(MANI_A)[:100]), clock="2026-12-31 06:00")
+
+    assert (site.get(DHARMAPURI, FETCHED), site.get(JOINT, FETCHED)) == before
+
+
+def test_text_is_stored_as_given_whatever_it_contains(engine: Engine) -> None:
+    site = recorded(engine)
+    mani = saved_list(MANI_A)
+    # What COPY and Postgres's arrays write in their own way: \N is a null, and so is NULL.
+    subject, askers = r'\N back\slash \t "quoted" {braces}, खुली सभा', ['Shri "A", {B}', "NULL", r"\N"]
+    entry(mani, 8, 4028).update(subjects=subject, member=askers)
+
+    load(engine, site, answer(MANI_A, mani))
+
+    with engine.connect() as connection:
+        stored = connection.execute(
+            select(question.c.subject, question.c.askers_as_given).where(question.c.slug == "8-unstarred-4028")
+        ).one()
+    assert tuple(stored) == (subject, askers)
 
 
 def test_later_runs_read_the_session_underway_and_every_whole_list_once_after_it_ends(
