@@ -3,6 +3,8 @@ sansad.in's saved list of sitting Members and vacant Constituencies."""
 
 from __future__ import annotations
 
+import time
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
@@ -72,6 +74,35 @@ def test_search_offers_near_spellings_when_nothing_matches_as_written(engine: En
 
     assert found["near_spellings"] is True
     assert names(found) == ["D. Purandeswari"]
+
+
+@pytest.mark.parametrize(
+    ("query", "found"),
+    [
+        ("purandeshw", ["D. Purandeswari"]),  # Only the beginning of the name is this near.
+        ("Purandeshwari Rajahmundri", ["D. Purandeswari"]),
+        ("Purandeshwari Hamirpur", []),
+        ("zzzznotfound", []),
+    ],
+)
+def test_near_spellings_must_be_near_for_every_word_of_the_query(engine: Engine, query: str, found: list[str]) -> None:
+    site = loaded(engine)
+
+    answer = site.get(f"/search?q={query}", FETCHED)
+
+    assert names(answer) == found
+    assert answer["near_spellings"] is bool(found)
+
+
+def test_a_very_long_word_is_searched_for_at_once(engine: Engine) -> None:
+    """Comparing a word this long with every name letter by letter takes minutes."""
+    site = loaded(engine)
+
+    started = time.perf_counter()
+    found = site.get(f"/search?q={'a' * 20_000}", FETCHED)
+
+    assert found["results"] == []
+    assert time.perf_counter() - started < 5
 
 
 def test_search_finds_every_constituency_of_a_name_in_state_order(engine: Engine) -> None:
