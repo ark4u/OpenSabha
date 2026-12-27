@@ -229,19 +229,25 @@ def questions_measured_over(
     """Measures a Member's Questions over `answered`, the days of their time in the House on
     which Questions were answered. A Sitting without Questions, such as the first Session's,
     or one whose answers are not published yet, counts against no one."""
-    days = set(answered)
-    measured = measure_over(days & set(sittings), offices, QUESTIONS_NOT_WHILE)
+    over = measure_over(answered, offices, QUESTIONS_NOT_WHILE)
+    at_sittings = set(sittings)
+    left_out = (
+        NotApplicable(n.office, tuple(day for day in n.sittings if day in at_sittings)) for n in over.not_applicable
+    )
     return QuestionsMeasured(
-        measured.sittings,
-        measured.not_applicable,
-        frozenset(measure_over(days, offices, QUESTIONS_NOT_WHILE).sittings),
+        tuple(day for day in over.sittings if day in at_sittings),
+        tuple(n for n in left_out if n.sittings),
+        frozenset(over.sittings),
     )
 
 
-def count_questions(asked: Iterable[tuple[date, QuestionType]], measured: QuestionsMeasured) -> Questions:
-    """A Member's Questions: one for each Question they are named on, of each type, answered
-    on a day they are measured over."""
-    counted = Counter(kind for day, kind in asked if day in measured.days)
+def count_questions(asked: Iterable[tuple[date, QuestionType, int]], measured: QuestionsMeasured) -> Questions:
+    """A Member's Questions, from how many of each type they are named on that were answered
+    on each day: those of the days they are measured over."""
+    counted: Counter[QuestionType] = Counter()
+    for day, kind, questions in asked:
+        if day in measured.days:
+            counted[kind] += questions
     return Questions(counted[QuestionType.STARRED], counted[QuestionType.UNSTARRED], len(measured.sittings))
 
 

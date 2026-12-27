@@ -6,7 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -75,6 +75,7 @@ from doge.db import (
 )
 from doge.offices import MinisterLevel, OfficeKind
 from doge.record import (
+    QUESTIONS_NOT_WHILE,
     Attendance,
     HeldOffice,
     PerSitting,
@@ -1052,13 +1053,14 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
             bills_sources = _bills_sources(connection, private_members_bills)
             figures = _attendance_figures(connection)
             figure = figures.get(row.member_id)
+            held = held_offices(connection)
             not_required = (
-                _not_required(connection, row.member_id, held_offices(connection).get(row.mpsno, []), offices)
+                _not_required(connection, row.member_id, held.get(row.mpsno, []), offices)
                 if figure
                 else []
             )
             data_up_to, source = _attendance_source(connection)
-            questions = _member_questions(connection, row.member_id, row.mpsno, offices)
+            questions = _member_questions(connection, row.member_id, row.mpsno, offices, held)
         profile = profile_url(House.LOK_SABHA, row.mpsno)
         return Member(
             slug=row.slug,
@@ -2081,11 +2083,16 @@ class _QuestionsCounted:
     measured: QuestionsMeasured
 
 
-def _question_figures(connection: Connection) -> dict[int, _QuestionsCounted]:
+def _question_figures(connection: Connection, held: Mapping[int, list[HeldOffice]]) -> dict[int, _QuestionsCounted]:
     """Every Member's Questions in the 18th Lok Sabha, by Member id: those answered in their
     time in the House, less on days they held an Office whose holders ask none, measured
     over the Sittings of that time at which Questions were answered. A Member not yet in
-    any attendance list has no time in the House, and no figure."""
+    any attendance list has no time in the House, and no figure. `held` is every Member's
+    Offices, from `held_offices`.
+
+    One Member's page needs the whole House's figures for the average, so Postgres totals
+    each Member's Questions, and only a Member whose total may include some that do not
+    count, because of an Office or their time in the House, is counted day by day."""
     answered = sorted(
         connection.execute(select(question.c.answer_date).distinct().where(question.c.lok_sabha == LOK_SABHA)).scalars()
     )
@@ -2100,29 +2107,77 @@ def _question_figures(connection: Connection) -> dict[int, _QuestionsCounted]:
             )
         ).group_by(attendance.c.member_id, member.c.mpsno)
     ).all()
-    asked: dict[int, list[tuple[dt.date, QuestionType]]] = {}
-    for row in connection.execute(
-        select(question_asker.c.member_id, question.c.answer_date, question.c.type, func.count().label("questions"))
-        .join(question, question.c.id == question_asker.c.question_id)
-        .where(question.c.lok_sabha == LOK_SABHA)
-        .group_by(question_asker.c.member_id, question.c.answer_date, question.c.type)
-    ):
-        asked.setdefault(row.member_id, []).extend([(row.answer_date, QuestionType(row.type))] * row.questions)
-    offices = held_offices(connection)
+    totals = {
+        row.member_id: row
+        for row in connection.execute(
+            select(
+                question_asker.c.member_id,
+                func.count().filter(question.c.type == QuestionType.STARRED).label("starred"),
+                func.count().filter(question.c.type == QuestionType.UNSTARRED).label("unstarred"),
+                func.min(question.c.answer_date).label("first_answer"),
+                func.max(question.c.answer_date).label("last_answer"),
+            )
+            .join(question, question.c.id == question_asker.c.question_id)
+            .where(question.c.lok_sabha == LOK_SABHA)
+            .group_by(question_asker.c.member_id)
+        )
+    }
+    excluding = {
+        mpsno: tuple(o for o in offices if o.kind in QUESTIONS_NOT_WHILE) for mpsno, offices in held.items()
+    }
+    # The Members whose total may include Questions their figure leaves out.
+    partly_counted = {
+        row.member_id
+        for row in times
+        if (total := totals.get(row.member_id))
+        and (
+            excluding.get(row.mpsno)
+            or total.first_answer < row.first_sitting
+            or total.last_answer > row.last_sitting
+        )
+    }
+    by_day = _questions_by_day(connection, partly_counted) if partly_counted else {}
+    # Most Members share their time in the House, and so what they are measured over.
+    measured_over: dict[tuple[dt.date, dt.date, tuple[HeldOffice, ...]], QuestionsMeasured] = {}
     figures = {}
     for row in times:
-        days = [day for day in answered if row.first_sitting <= day <= row.last_sitting]
-        measured = questions_measured_over(days, sittings, offices.get(row.mpsno, []))
-        figures[row.member_id] = _QuestionsCounted(count_questions(asked.get(row.member_id, []), measured), measured)
+        time = (row.first_sitting, row.last_sitting, excluding.get(row.mpsno, ()))
+        measured = measured_over.get(time)
+        if measured is None:
+            days = [day for day in answered if row.first_sitting <= day <= row.last_sitting]
+            measured = measured_over[time] = questions_measured_over(days, sittings, time[2])
+        total = totals.get(row.member_id)
+        if row.member_id in partly_counted:
+            counted = count_questions(by_day.get(row.member_id, []), measured)
+        elif total:
+            counted = Questions(total.starred, total.unstarred, len(measured.sittings))
+        else:
+            counted = Questions(0, 0, len(measured.sittings))
+        figures[row.member_id] = _QuestionsCounted(counted, measured)
     return figures
 
 
+def _questions_by_day(
+    connection: Connection, member_ids: Collection[int]
+) -> dict[int, list[tuple[dt.date, QuestionType, int]]]:
+    """How many Questions of each type each of these Members is named on, by the day answered."""
+    asked: dict[int, list[tuple[dt.date, QuestionType, int]]] = {}
+    for row in connection.execute(
+        select(question_asker.c.member_id, question.c.answer_date, question.c.type, func.count().label("questions"))
+        .join(question, question.c.id == question_asker.c.question_id)
+        .where(question.c.lok_sabha == LOK_SABHA, question_asker.c.member_id.in_(member_ids))
+        .group_by(question_asker.c.member_id, question.c.answer_date, question.c.type)
+    ):
+        asked.setdefault(row.member_id, []).append((row.answer_date, QuestionType(row.type), row.questions))
+    return asked
+
+
 def _member_questions(
-    connection: Connection, member_id: int, mpsno: int, offices: list[Office]
+    connection: Connection, member_id: int, mpsno: int, offices: list[Office], held: Mapping[int, list[HeldOffice]]
 ) -> MemberQuestions | None:
     """A Member's Questions beside the House average, with every Question they are named on."""
     loaded = _questions_source(connection)
-    figures = _question_figures(connection)
+    figures = _question_figures(connection, held)
     counted = figures.get(member_id)
     if loaded is None or counted is None:
         return None
