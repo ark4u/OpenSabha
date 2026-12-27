@@ -7,10 +7,11 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from doge.api import create_app
-from doge.loader import load_members, load_photos
+from doge.db import raw_response
+from doge.loader import load_members, load_photos, optimize_photo
 from doge.sansad import FetchFailed, SavedResponse, ShapeChanged
 from tests.conftest import FETCHED, MEMBERS, PHOTO, VACANT, Site, at, entry, loaded, names, only, saved
 
@@ -176,10 +177,20 @@ def test_our_own_copy_of_the_official_photo_is_served_and_credited(engine: Engin
         "url": "https://sansad.in/getFile/dms/fetch/f67837c8-f1e6-4194-9939-01c9dcd4a09f?source=dsp2",
         "fetched_at": "2026-12-18T10:18:00+05:30",
     }
+    raw_photo = saved(PHOTO)
+    assert raw_photo.content is not None
+    expected_content, expected_type = optimize_photo(raw_photo.content, "image/jpeg")
+    assert expected_type == "image/webp"
+    assert len(expected_content) < len(raw_photo.content)
+
     response = TestClient(create_app(engine, FETCHED)).get("/people/5814/photo")
     assert response.status_code == 200
-    assert response.headers["content-type"] == "image/jpeg"
-    assert response.content == saved(PHOTO).content
+    assert response.headers["content-type"] == expected_type
+    assert response.content == expected_content
+    # The raw upstream photo stays archived unchanged (ADR 0003).
+    with engine.connect() as connection:
+        archived = connection.execute(select(raw_response.c.body).where(raw_response.c.url == raw_photo.url)).scalar_one()
+    assert archived == raw_photo.content
     # A photo we already hold is not fetched again for a while,
     assert load_photos(engine, site.client(at("2027-01-17 10:17"))) == 0
     # then it is, in case sansad.in has replaced it at the same address.
