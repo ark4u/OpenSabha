@@ -4,7 +4,6 @@ database for the web app (ADR 0005), and it takes "now" from an injected clock."
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import re
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
@@ -1242,17 +1241,27 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
 
     @app.get("/people/{slug}/photo")
     def get_photo(slug: str, if_none_match: Annotated[list[str] | None, Header()] = None) -> Response:
+        wildcard, candidates = _etag_candidates(if_none_match or [])
         with engine.connect() as connection:
-            row = connection.execute(
-                select(photo.c.media_type, photo.c.content)
-                .join(person, person.c.photo_url == photo.c.url)
-                .where(_person_named(slug))
-            ).first()
+            if wildcard or candidates:
+                matches: ColumnElement[bool] = literal(True) if wildcard else photo.c.etag.in_(candidates)
+                body: ColumnElement[bytes | None] = case((matches, None), else_=photo.c.content)
+                row = connection.execute(
+                    select(photo.c.media_type, photo.c.etag, body.label("content"))
+                    .join(person, person.c.photo_url == photo.c.url)
+                    .where(_person_named(slug))
+                ).first()
+            else:
+                row = connection.execute(
+                    select(photo.c.media_type, photo.c.etag, photo.c.content)
+                    .join(person, person.c.photo_url == photo.c.url)
+                    .where(_person_named(slug))
+                ).first()
         if row is None:
             raise HTTPException(404, "No photo")
-        etag = f'"{hashlib.sha256(row.content).hexdigest()[:32]}"'
+        etag = f'"{row.etag}"'
         headers = {"ETag": etag, "Cache-Control": "public, max-age=86400"}
-        if _names_etag(if_none_match or [], etag):
+        if row.content is None:
             return Response(status_code=304, headers=headers)
         return Response(content=row.content, media_type=row.media_type, headers=headers)
 
@@ -1356,10 +1365,17 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
     return app
 
 
-def _names_etag(if_none_match: Sequence[str], etag: str) -> bool:
-    """Whether a request's If-None-Match headers name the ETag, or any at all with `*`. A weak
-    ETag (`W/"..."`) counts as its strong one, as RFC 9110 has it for this header."""
-    return any(value.strip() == "*" or etag in re.findall(r'"[^"]*"', value) for value in if_none_match)
+def _etag_candidates(if_none_match: Sequence[str]) -> tuple[bool, list[str]]:
+    """Parse If-None-Match headers into (matches_any, unquoted_etags). A weak ETag
+    (`W/"..."`) counts as its strong one, as RFC 9110 has it for this header."""
+    wildcard = False
+    candidates: list[str] = []
+    for value in if_none_match:
+        if value.strip() == "*":
+            wildcard = True
+        else:
+            candidates.extend(match[1:-1] for match in re.findall(r'"[^"]*"', value))
+    return wildcard, candidates
 
 
 # The papers every Sitting day has: its List of Business, and the Bulletins Part I (the
