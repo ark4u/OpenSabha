@@ -10,12 +10,27 @@ from datetime import date
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, insert, select
+from sqlalchemy import Engine, func, insert, select
 
-from doge.db import attendance, member, party_snapshot
+from doge import loader
+from doge.db import attendance, member, party_snapshot, raw_response
 from doge.loader import load_attendance
 from doge.sansad import SavedResponse, ShapeChanged
-from tests.conftest import FETCHED, at, recorded, saved_attendance, saved_offices
+from tests.conftest import (
+    ATTENDANCE,
+    CALENDAR,
+    COUNCIL,
+    FETCHED,
+    FIXTURES,
+    MEMBERS,
+    OFFICE_PAGES,
+    POSITIONS,
+    VACANT,
+    at,
+    recorded,
+    saved_attendance,
+    saved_offices,
+)
 
 DHARMAPURI = "/members/5814-dharmapuri-tamil-nadu"  # Mani A
 MANI_A = 5814
@@ -189,3 +204,23 @@ def test_another_lok_sabha_s_entries_change_no_page_of_this_one(engine: Engine) 
             connection.execute(insert(party_snapshot).values(member_id=other, date=day, party_id=party))
 
     assert [site.get(path, FETCHED) for path in paths] == before
+
+
+def test_one_run_asks_for_each_position_history_once(
+    engine: Engine, database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("DOGE_FIXED_NOW", FETCHED.now().isoformat())
+    debate_dates = [f"debate-dates-session-{n}-2026-12-18.json" for n in range(1, 10)]
+    files = [CALENDAR, *debate_dates, MEMBERS, VACANT, COUNCIL, POSITIONS, *OFFICE_PAGES, ATTENDANCE]
+
+    loader.main(["sessions", "members", "offices", "attendance", *(f"--replay={FIXTURES / name}" for name in files)])
+
+    histories = select(raw_response.c.url).where(raw_response.c.url.contains("/positionHeld?"))
+    with engine.connect() as connection:
+        asked = connection.execute(histories).scalars().all()
+        members = set(connection.execute(select(member.c.mpsno)).scalars())
+        vacated = connection.execute(select(func.count()).where(member.c.vacated_on.is_not(None))).scalar_one()
+    # The offices step reads every Member's; the attendance step dates the Vacancies by them.
+    assert len(asked) == len(set(asked)) == len(members)
+    assert vacated > 0

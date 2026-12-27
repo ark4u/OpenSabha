@@ -22,13 +22,14 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 import psycopg
 from psycopg import sql
-from sqlalchemy import Connection, Engine, Table, delete, func, insert, or_, select, update
+from sqlalchemy import Column, Connection, Engine, Table, delete, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 
 from doge import CONSTITUENCIES, FIRST_SITTING, LOK_SABHA
@@ -117,7 +118,7 @@ from doge.sansad import (
     profile_url,
 )
 from doge.slugs import slugify
-from doge.today import classify, read_calendar
+from doge.today import Calendar, classify, read_calendar
 
 # Named, not __name__, so `python -m doge.loader` logs as doge.loader too.
 log = logging.getLogger("doge.loader")
@@ -195,9 +196,10 @@ def load_sessions(engine: Engine, client: SourceClient) -> int:
             )
         if periods:
             connection.execute(insert(sitting_period), periods)
-        _record_source(connection, SITTING_DAYS, fetched.url, fetched.fetched_at)
-        for number, dates in debates.items():
-            _record_source(connection, debate_dates_source(number), dates.url, dates.fetched_at)
+        _record_sources(
+            connection,
+            {SITTING_DAYS: fetched, **{debate_dates_source(number): dates for number, dates in debates.items()}},
+        )
     return len(days.keys() | sittings.keys())
 
 
@@ -499,29 +501,34 @@ def load_offices(engine: Engine, client: SourceClient) -> int:
             ).items()
         }
         connection.execute(delete(office))
-        for o in offices:
-            office_id = connection.execute(
-                insert(office)
-                .values(
-                    person_id=people[o.holder],
-                    kind=o.kind,
-                    level=o.level,
-                    first_date=o.period.first,
-                    last_date=o.period.last,
-                    end_not_published=o.end_not_published,
-                    source_url=o.source_url,
-                    fetched_at=o.fetched_at,
-                )
-                .returning(office.c.id)
-            ).scalar_one()
-            if o.ministries:
-                connection.execute(
-                    insert(office_ministry),
-                    [{"office_id": office_id, "ministry_id": ministry_ids[m.slug]} for m in o.ministries],
-                )
-        _record_source(connection, MINISTERS, council.url, council.fetched_at)
-        for kind, fetched in pages.items():
-            _record_source(connection, OFFICE_PAGES[kind][1], fetched.url, fetched.fetched_at)
+        if offices:
+            # In the offices' order, so that each id returned is known to be its Office's.
+            office_ids = connection.execute(
+                insert(office).returning(office.c.id, sort_by_parameter_order=True),
+                [
+                    {
+                        "person_id": people[o.holder],
+                        "kind": o.kind,
+                        "level": o.level,
+                        "first_date": o.period.first,
+                        "last_date": o.period.last,
+                        "end_not_published": o.end_not_published,
+                        "source_url": o.source_url,
+                        "fetched_at": o.fetched_at,
+                    }
+                    for o in offices
+                ],
+            ).scalars()
+            answers_for = [
+                {"office_id": office_id, "ministry_id": ministry_ids[m.slug]}
+                for office_id, o in zip(office_ids, offices, strict=True)
+                for m in o.ministries
+            ]
+            if answers_for:
+                connection.execute(insert(office_ministry), answers_for)
+        _record_sources(
+            connection, {MINISTERS: council, **{OFFICE_PAGES[kind][1]: fetched for kind, fetched in pages.items()}}
+        )
     return len(offices)
 
 
@@ -670,9 +677,9 @@ def load_attendance(engine: Engine, client: SourceClient) -> int:
                 attendance.c.member_id.in_(select(member.c.id).where(member.c.lok_sabha == LOK_SABHA))
             )
         )
-        _copy_attendance(connection, rows)
-        for day, fetched in lists.items():
-            _record_source(connection, attendance_source(day), fetched.url, fetched.fetched_at)
+        # There are some 85,000 entries, one per Member and Sitting.
+        _copy(connection, (attendance.c.member_id, attendance.c.date, attendance.c.code), rows)
+        _record_sources(connection, {attendance_source(day): fetched for day, fetched in lists.items()})
         connection.execute(
             update(member).where(member.c.lok_sabha == LOK_SABHA).values(vacated_on=None, vacated_fetched_at=None)
         )
@@ -683,20 +690,6 @@ def load_attendance(engine: Engine, client: SourceClient) -> int:
                 .values(vacated_on=day.value, vacated_fetched_at=day.fetched_at)
             )
     return len(rows)
-
-
-def _copy_attendance(connection: Connection, rows: Iterable[tuple[int, date, str]]) -> None:
-    """Adds the entries with COPY: there are some 85,000, one per Member and Sitting, and an
-    INSERT is run once for each."""
-    columns = (attendance.c.member_id, attendance.c.date, attendance.c.code)
-    statement = sql.SQL("COPY {} ({}) FROM STDIN").format(
-        sql.Identifier(attendance.name), sql.SQL(", ").join(sql.Identifier(c.name) for c in columns)
-    )
-    driver = connection.connection.driver_connection
-    assert isinstance(driver, psycopg.Connection)
-    with driver.cursor() as cursor, cursor.copy(statement) as copy:
-        for row in rows:
-            copy.write_row(row)
 
 
 def _report_unplaced(entry: AttendanceEntry, day: date, memberships: int) -> None:
@@ -850,12 +843,13 @@ def _check_offices(codes: Mapping[int, Mapping[date, AttendanceCode]], offices: 
 PAPERS_LOOK_BACK = timedelta(days=7)
 
 
-def load_papers(engine: Engine, client: SourceClient) -> int:
+def load_papers(engine: Engine, client: SourceClient, calendar: Calendar | None = None) -> int:
     """Load the official papers of the Sitting days that matter today, and return how
     many papers were seen for the first time. Those days are today, if it is a Sitting day;
     the next Sitting day, whose papers come out ahead of it; and the Sitting days in the
     PAPERS_LOOK_BACK before today. Each one's calendar of papers is read, and each one's
-    list of uncorrected debates once the day has come. Run the sessions step first.
+    list of uncorrected debates once the day has come. Run the sessions step first; the
+    calendar it loaded is read here unless the caller has just read it.
 
     A paper keeps the time it was first seen, unless it was found late (`_store_papers`).
     When the Secretariat puts another file in its place, its address is updated and the
@@ -865,8 +859,9 @@ def load_papers(engine: Engine, client: SourceClient) -> int:
     leaves the papers already loaded untouched.
     """
     day = today_in_india(client.clock)
-    with engine.connect() as connection:
-        calendar = read_calendar(connection)
+    if calendar is None:
+        with engine.connect() as connection:
+            calendar = read_calendar(connection)
     if not calendar.sitting_days:
         log.warning("No Sitting days are loaded, so no papers are: run the sessions step first")
         return 0
@@ -1323,39 +1318,54 @@ def load_questions(engine: Engine, client: SourceClient) -> int:
         if session is not None:
             replaced &= question.c.session == session
         connection.execute(delete(question).where(replaced))
-        ids: dict[str, int] = {}
-        if found:
-            ids = dict(
-                connection.execute(
-                    insert(question).returning(question.c.slug, question.c.id),
-                    [
-                        {
-                            "lok_sabha": LOK_SABHA,
-                            "session": q.session,
-                            "type": q.type,
-                            "number": q.number,
-                            "slug": _question_slug(q.session, q.type, q.number),
-                            "answer_date": q.answer_date,
-                            "subject": q.subject,
-                            "ministry_id": ministries.get(_question_ministry_key(q.ministry)),
-                            "ministry_as_given": q.ministry,
-                            "askers_as_given": list(q.askers),
-                            "pdf_url": q.pdf_url,
-                            "pdf_url_hindi": q.pdf_url_hindi,
-                            "fetched_at": fetched_at[key],
-                        }
-                        for key, q in sorted(found.items())
-                    ],
-                ).all()
+        _copy(
+            connection,
+            (
+                question.c.lok_sabha,
+                question.c.session,
+                question.c.type,
+                question.c.number,
+                question.c.slug,
+                question.c.answer_date,
+                question.c.subject,
+                question.c.ministry_id,
+                question.c.ministry_as_given,
+                question.c.askers_as_given,
+                question.c.pdf_url,
+                question.c.pdf_url_hindi,
+                question.c.fetched_at,
+            ),
+            (
+                (
+                    LOK_SABHA,
+                    q.session,
+                    q.type.value,
+                    q.number,
+                    _question_slug(q.session, q.type, q.number),
+                    q.answer_date,
+                    q.subject,
+                    ministries.get(_question_ministry_key(q.ministry)),
+                    q.ministry,
+                    list(q.askers),
+                    q.pdf_url,
+                    q.pdf_url_hindi,
+                    fetched_at[key],
+                )
+                for key, q in sorted(found.items())
+            ),
+        )
+        # COPY returns no ids. What was there is deleted, so these are the Questions just added.
+        ids = {
+            (row.session, QuestionType(row.type), row.number): row.id
+            for row in connection.execute(
+                select(question.c.session, question.c.type, question.c.number, question.c.id).where(replaced)
             )
-        if asked:
-            connection.execute(
-                insert(question_asker),
-                [
-                    {"question_id": ids[_question_slug(q.session, q.type, q.number)], "member_id": member_id}
-                    for member_id, _, q in asked
-                ],
-            )
+        }
+        _copy(
+            connection,
+            (question_asker.c.question_id, question_asker.c.member_id),
+            ((ids[q.key], member_id) for member_id, _, q in asked),
+        )
         stale = QUESTIONS_SOURCES if session is None else questions_session_sources(session)
         connection.execute(delete(record_source).where(record_source.c.record_type.startswith(stale)))
         connection.execute(
@@ -1580,11 +1590,48 @@ def _upsert_ids(
     return {tuple(row[1:]): row[0] for row in returned}
 
 
-def _record_source(connection: Connection, record_type: str, url: str, fetched_at: datetime) -> None:
-    source = {"record_type": record_type, "url": url, "fetched_at": fetched_at}
-    connection.execute(
-        upsert(record_source).values(source).on_conflict_do_update(index_elements=["record_type"], set_=source)
+def _copy(connection: Connection, columns: Sequence[Column[Any]], rows: Iterable[Sequence[object]]) -> None:
+    """Adds rows to the columns' table with one COPY, in the connection's transaction. For
+    tables of tens of thousands of rows, which an INSERT takes far longer to add."""
+    statement = sql.SQL("COPY {} ({}) FROM STDIN").format(
+        sql.Identifier(columns[0].table.name), sql.SQL(", ").join(sql.Identifier(c.name) for c in columns)
     )
+    driver = connection.connection.driver_connection
+    assert isinstance(driver, psycopg.Connection)
+    with driver.cursor() as cursor, cursor.copy(statement) as copy:
+        for row in rows:
+            copy.write_row(row)
+
+
+def _record_source(connection: Connection, record_type: str, url: str, fetched_at: datetime) -> None:
+    _record_sources(connection, {record_type: Fetched(url, fetched_at, None)})
+
+
+def _record_sources(connection: Connection, answers: Mapping[str, Fetched[Any]]) -> None:
+    """Records the answer each record type was loaded from, at least one, in one statement."""
+    statement = upsert(record_source).values(
+        [{"record_type": of, "url": answer.url, "fetched_at": answer.fetched_at} for of, answer in answers.items()]
+    )
+    connection.execute(
+        statement.on_conflict_do_update(
+            index_elements=["record_type"],
+            set_={"url": statement.excluded.url, "fetched_at": statement.excluded.fetched_at},
+        )
+    )
+
+
+class RunClient(SourceClient):
+    """The source client for one run of the loader. It asks for each Person's position history
+    once: the offices step reads every one, and the attendance step then needs some again."""
+
+    @cached_property
+    def _histories(self) -> dict[tuple[House, int], Fetched[list[Position]]]:
+        return {}
+
+    def positions_held(self, house: House, number: int) -> Fetched[list[Position]]:
+        if (house, number) not in self._histories:
+            self._histories[house, number] = super().positions_held(house, number)
+        return self._histories[house, number]
 
 
 STEPS: dict[str, tuple[Callable[[Engine, SourceClient], int], str]] = {
@@ -1617,22 +1664,27 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     engine = make_engine(os.environ["DATABASE_URL"])
     clock = clock_from_env(os.environ.get("DOGE_FIXED_NOW"))
+    calendar: Calendar | None = None
     if args.sitting_days_only:
         day = today_in_india(clock)
         with engine.connect() as connection:
-            if day not in read_calendar(connection).sitting_days:
-                print(f"{day} is not a Sitting day by the loaded calendar, so nothing was loaded.")
-                return
+            calendar = read_calendar(connection)
+        if day not in calendar.sitting_days:
+            print(f"{day} is not a Sitting day by the loaded calendar, so nothing was loaded.")
+            return
     transport: Transport = (
         ReplayTransport([saved for path in args.replay for saved in SavedResponse.from_file(path)])
         if args.replay
         else HttpTransport()
     )
     # Saved responses ask nothing of sansad.in, so a replay need not wait between them.
-    client = SourceClient(transport, RawArchive(engine), clock, min_interval_seconds=0 if args.replay else 2.0)
+    client = RunClient(transport, RawArchive(engine), clock, min_interval_seconds=0 if args.replay else 2.0)
     for step in args.steps or STEPS:
         load, what = STEPS[step]
-        print(f"Loaded {load(engine, client)} {what}.")
+        if step == "sessions":
+            calendar = None  # This step replaces the calendar read above.
+        count = load_papers(engine, client, calendar) if step == "papers" else load(engine, client)
+        print(f"Loaded {count} {what}.")
 
 
 if __name__ == "__main__":
