@@ -72,4 +72,4 @@ def test_the_real_transport_names_the_project_and_reports_a_refusal_or_a_cut_off
         transport.get(f"{local_server}/cut-off")
 
     assert len(Recorder.user_agents) == 3
-    assert all("DOGE" in ua and "https://github.com/ark4u/DOGE" in ua for ua in Recorder.user_agents)
+    assert all("OpenSabha" in ua and "https://github.com/ark4u/OpenSabha" in ua for ua in Recorder.user_agents)

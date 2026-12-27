@@ -39,7 +39,7 @@ from doge import LOK_SABHA
 from doge.clock import Clock
 
 SANSAD = "https://sansad.in"
-USER_AGENT = "DOGE/0.1 (+https://github.com/ark4u/DOGE; non-commercial civic record of the Lok Sabha)"
+USER_AGENT = "OpenSabha/0.1 (+https://github.com/ark4u/OpenSabha; non-commercial civic record of the Lok Sabha)"
 
 
 @dataclass(frozen=True)

@@ -34,7 +34,7 @@ test("Outside any Session, Today names the next Session, credits its sources and
   await expect(page.getByText(/^Day’s papers as fetched on /)).toBeVisible();
 
   const report = new URL((await page.getByRole("link", { name: "Report an error" }).getAttribute("href")) ?? "");
-  expect(`${report.origin}${report.pathname}`).toBe("https://github.com/ark4u/DOGE/issues/new");
+  expect(`${report.origin}${report.pathname}`).toBe("https://github.com/ark4u/OpenSabha/issues/new");
   expect(report.searchParams.get("body")).toContain(`Page: ${baseURL}/`);
 });
 

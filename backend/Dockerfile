@@ -15,4 +15,4 @@ RUN useradd --system --no-create-home doge
 USER doge
 
 EXPOSE 8000
-CMD ["sh", "-c", "python -m doge.migrate && uvicorn doge.main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "python -m doge.migrate && exec uvicorn doge.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
