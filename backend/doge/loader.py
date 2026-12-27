@@ -18,6 +18,7 @@ import argparse
 import logging
 import os
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from doge.db import (
     LIVE_VIDEO,
     MEMBERS,
     MINISTERS,
+    POSITIONS_HELD_SOURCES,
     QUESTIONS_SESSION_SOURCES,
     QUESTIONS_SOURCES,
     SITTING_DAYS,
@@ -68,10 +70,12 @@ from doge.db import (
     party_snapshot,
     person,
     photo,
+    positions_held_source,
     question,
     question_asker,
     questions_session_sources,
     questions_source,
+    raw_response,
     record_source,
     sitting,
     sitting_day,
@@ -115,6 +119,8 @@ from doge.sansad import (
     SourceClient,
     SourceError,
     Transport,
+    parse_members,
+    parse_positions,
     profile_url,
 )
 from doge.slugs import slugify
@@ -423,16 +429,22 @@ class _Office:
     end_not_published: bool = False
 
 
-def load_offices(engine: Engine, client: SourceClient) -> int:
-    """Replace the Offices held during the 18th Lok Sabha with those the sources give
-    now, and return how many were loaded: Ministers with their levels and Ministries,
+# A holder's position history is read again once it was last read this long ago, so that
+# daily runs take in a silent Secretariat edit within a week.
+OFFICES_RECHECK = timedelta(days=7)
+
+
+def load_offices(engine: Engine, client: SourceClient, every_history: bool = False) -> int:
+    """Bring the Offices held during the 18th Lok Sabha in line with those the sources give
+    now, and return how many are then loaded: Ministers with their levels and Ministries,
     the Speaker, the Deputy Speaker and the Leader of the Opposition.
 
-    Who is a Minister today comes from the Council of Ministers list. The dates, levels
-    and Ministries of ministerial Offices come from position histories, read for every
-    Member of the 18th Lok Sabha (a former Minister is in no other list), every
-    Minister in the list, and everyone who held a ministerial Office at the last load.
-    The other Offices come from their pages on the Lok Sabha's site. A Minister who
+    Who is a Minister today comes from the Council of Ministers list, and the Speaker,
+    Deputy Speaker and Leader of the Opposition come from their pages on the Lok Sabha's
+    site; those four answers are read on every run. The dates, levels and Ministries of
+    ministerial Offices come from position histories, which a run leaves unread when
+    `_holders_to_fetch` finds them current, keeping their stored Offices and Ministries
+    intact; with `every_history` it reads every holder's history again. A Minister who
     sits in the Rajya Sabha is added as a Person with no Lok Sabha Membership.
 
     An Office whose dates the sources do not give exactly is reported and not loaded,
@@ -440,8 +452,9 @@ def load_offices(engine: Engine, client: SourceClient) -> int:
     first. One exception: a ministerial Office left open in the history of a Member the
     Council of Ministers list no longer names is over, but its last day is not
     published. It is loaded with its first day and marked so, and never given an end
-    date the sources do not state. Every answer is read and checked before anything is written, so one that
-    cannot be trusted fails loudly and leaves the Offices already loaded untouched.
+    date the sources do not state. Every answer the run reads is checked before anything
+    is written, so one that cannot be trusted fails loudly and leaves the Offices already
+    loaded untouched.
     """
     council = client.council_of_ministers()
     ministers = {(m.house, m.number): m for m in council.value}
@@ -451,25 +464,59 @@ def load_offices(engine: Engine, client: SourceClient) -> int:
     if prime_minister is None:
         raise ShapeChanged(council.url, "the Council of Ministers list names no Prime Minister")
     pages = {kind: client.office_holders(page) for kind, (page, _) in OFFICE_PAGES.items()}
+    today = today_in_india(client.clock)
     with engine.connect() as connection:
-        earlier = connection.execute(
-            select(person.c.mpsno, person.c.rs_mpsno)
-            .distinct()
+        earlier_rows = connection.execute(
+            select(person.c.mpsno, person.c.rs_mpsno, office.c.level, office.c.last_date, office.c.end_not_published)
             .join(office, office.c.person_id == person.c.id)
             .where(office.c.kind == OfficeKind.MINISTER)
         ).all()
-        members = set(connection.execute(select(member.c.mpsno).where(member.c.lok_sabha == LOK_SABHA)).scalars())
-    holders = sorted(
-        set(ministers)
-        | {(House.LOK_SABHA, number) for number in members}
-        | {(House.LOK_SABHA, ls) if ls is not None else (House.RAJYA_SABHA, rs) for ls, rs in earlier}
-    )
-    histories = {holder: client.positions_held(*holder) for holder in holders}
-    terms = prime_ministers_terms(_pairs(histories[prime_minister].value))
-    if not terms:
-        raise ShapeChanged(histories[prime_minister].url, "the Prime Minister's position history gives no term")
+        member_rows = connection.execute(
+            select(member.c.mpsno, member.c.sitting).where(member.c.lok_sabha == LOK_SABHA)
+        ).all()
+        stored_sources = {
+            row.record_type: (row.url, row.fetched_at)
+            for row in connection.execute(
+                select(record_source.c.record_type, record_source.c.url, record_source.c.fetched_at).where(
+                    or_(
+                        record_source.c.record_type == MEMBERS,
+                        record_source.c.record_type.startswith(POSITIONS_HELD_SOURCES),
+                    )
+                )
+            )
+        }
+    members: dict[int, bool] = {}
+    for row in member_rows:
+        members[row.mpsno] = members.get(row.mpsno, False) or row.sitting
+    earlier: set[tuple[House, int]] = set()
+    open_levels: dict[tuple[House, int], list[MinisterLevel]] = {}
+    for ls, rs, level, last_date, end_not_published in earlier_rows:
+        holder = (House.LOK_SABHA, ls) if ls is not None else (House.RAJYA_SABHA, rs)
+        earlier.add(holder)
+        if last_date is None and not end_not_published and level is not None:
+            open_levels.setdefault(holder, []).append(MinisterLevel(level))
+    holders = sorted(set(ministers) | {(House.LOK_SABHA, number) for number in members} | earlier)
+    read_at = {
+        holder: stored_sources[source][1]
+        for holder in holders
+        if (source := positions_held_source(*holder)) in stored_sources
+    }
+    if every_history:
+        to_fetch = holders
+    else:
+        members_url = stored_sources[MEMBERS][0] if MEMBERS in stored_sources else None
+        with engine.connect() as connection:
+            prev_sitting = _sitting_when_read(connection, read_at, members_url)
+        to_fetch = _holders_to_fetch(holders, ministers, members, open_levels, read_at, prev_sitting, today)
 
-    offices = [o for holder, fetched in histories.items() for o in _ministerial(holder, ministers, fetched, terms)]
+    histories = {holder: client.positions_held(*holder) for holder in to_fetch}
+    log.info("Read the position histories of %d of %d holders", len(histories), len(holders))
+
+    offices: list[_Office] = []
+    if histories:
+        with engine.connect() as connection:
+            terms = _prime_ministers_terms(connection, client, prime_minister, histories, stored_sources)
+        offices += [o for holder, fetched in histories.items() for o in _ministerial(holder, ministers, fetched, terms)]
     offices += [o for kind, fetched in pages.items() for o in _office_holders(kind, fetched)]
     for holder in sorted({o.holder for o in offices if o.holder[0] is House.LOK_SABHA and o.holder[1] not in members}):
         log.warning("%s %d holds an Office but is not a Member of the 18th Lok Sabha; it is left out", *holder)
@@ -500,7 +547,17 @@ def load_offices(engine: Engine, client: SourceClient) -> int:
                 connection, ministry, key=("slug",), rows=[{"slug": m.slug, "name": m.name} for m in named.values()]
             ).items()
         }
-        connection.execute(delete(office))
+        stale_offices = [office.c.kind != OfficeKind.MINISTER]
+        replaced_people = [people[h] for h in histories if h in people]
+        if replaced_people:
+            stale_offices.append((office.c.kind == OfficeKind.MINISTER) & office.c.person_id.in_(replaced_people))
+        dropped_ls = (
+            select(person.c.id).where(person.c.mpsno.is_not(None), person.c.mpsno.not_in(members))
+            if members
+            else select(person.c.id).where(person.c.mpsno.is_not(None))
+        )
+        stale_offices.append((office.c.kind == OfficeKind.MINISTER) & office.c.person_id.in_(dropped_ls))
+        connection.execute(delete(office).where(or_(*stale_offices)))
         if offices:
             # In the offices' order, so that each id returned is known to be its Office's.
             office_ids = connection.execute(
@@ -527,9 +584,133 @@ def load_offices(engine: Engine, client: SourceClient) -> int:
             if answers_for:
                 connection.execute(insert(office_ministry), answers_for)
         _record_sources(
-            connection, {MINISTERS: council, **{OFFICE_PAGES[kind][1]: fetched for kind, fetched in pages.items()}}
+            connection,
+            {
+                MINISTERS: council,
+                **{OFFICE_PAGES[kind][1]: fetched for kind, fetched in pages.items()},
+                **{positions_held_source(*holder): fetched for holder, fetched in histories.items()},
+            },
         )
-    return len(offices)
+        return connection.execute(select(func.count()).select_from(office)).scalar_one()
+
+
+def _holders_to_fetch(
+    holders: Sequence[tuple[House, int]],
+    ministers: Mapping[tuple[House, int], CouncilMinister],
+    members: Mapping[int, bool],
+    open_levels: Mapping[tuple[House, int], Sequence[MinisterLevel]],
+    read_at: Mapping[tuple[House, int], datetime],
+    prev_sitting: Mapping[int, bool],
+    today: date,
+) -> list[tuple[House, int]]:
+    """The holders whose position history a run on `today` must read again: those never
+    read, read OFFICES_RECHECK or more ago (by date in IST), whose Council of Ministers
+    standing or rank disagrees with their stored open ministerial Offices, or whose Member
+    `sitting` status changed since their history was last read."""
+    to_fetch: list[tuple[House, int]] = []
+    for holder in holders:
+        read = read_at.get(holder)
+        if read is None or today - read.astimezone(IST).date() >= OFFICES_RECHECK:
+            to_fetch.append(holder)
+            continue
+        levels = open_levels.get(holder, ())
+        minister = ministers.get(holder)
+        if minister is not None:
+            if not levels or any(level not in RANK_LEVELS[minister.rank] for level in levels):
+                to_fetch.append(holder)
+                continue
+        elif levels:
+            to_fetch.append(holder)
+            continue
+        if holder[0] is House.LOK_SABHA and holder[1] in members and prev_sitting.get(holder[1]) != members[holder[1]]:
+            to_fetch.append(holder)
+    return to_fetch
+
+
+def _sitting_when_read(
+    connection: Connection,
+    read_at: Mapping[tuple[House, int], datetime],
+    members_url: str | None,
+) -> dict[int, bool]:
+    """For each LS Member with a stored position history, their `sitting` status in the
+    Member list archived at or before that history was read. Members with no matching
+    archived list are omitted, so they are read again."""
+    if members_url is None:
+        return {}
+    ls_times = {number: ts for (house, number), ts in read_at.items() if house is House.LOK_SABHA}
+    if not ls_times:
+        return {}
+    index = connection.execute(
+        select(raw_response.c.id, raw_response.c.fetched_at)
+        .where(raw_response.c.url == members_url)
+        .order_by(raw_response.c.fetched_at, raw_response.c.id)
+    ).all()
+    if not index:
+        return {}
+    timestamps = [row.fetched_at for row in index]
+    chosen_by_time: dict[datetime, int] = {}
+    for ts in set(ls_times.values()):
+        pos = bisect_right(timestamps, ts) - 1
+        if pos >= 0:
+            chosen_by_time[ts] = index[pos].id
+    if not chosen_by_time:
+        return {}
+    bodies = dict(
+        connection.execute(
+            select(raw_response.c.id, raw_response.c.body).where(raw_response.c.id.in_(set(chosen_by_time.values())))
+        ).all()
+    )
+    parsed: dict[int, dict[int, bool]] = {}
+    for row_id, body in bodies.items():
+        sitting_map: dict[int, bool] = {}
+        for m in parse_members(members_url, body):
+            sitting_map[m.mpsno] = sitting_map.get(m.mpsno, False) or m.sitting
+        parsed[row_id] = sitting_map
+    result: dict[int, bool] = {}
+    for number, ts in ls_times.items():
+        row_id = chosen_by_time.get(ts)
+        if row_id is not None and number in parsed[row_id]:
+            result[number] = parsed[row_id][number]
+    return result
+
+
+def _prime_ministers_terms(
+    connection: Connection,
+    client: SourceClient,
+    prime_minister: tuple[House, int],
+    histories: dict[tuple[House, int], Fetched[list[Position]]],
+    stored_sources: Mapping[str, tuple[str, datetime]],
+) -> list[date]:
+    """The Prime Minister's terms, from the history just read if there is one, else from
+    the archived answer for its stored record_source row (fetching it only if no archived
+    copy is found)."""
+    if prime_minister in histories:
+        fetched = histories[prime_minister]
+    elif (source := stored_sources.get(positions_held_source(*prime_minister))) is not None and (
+        archived := _archived_positions(connection, prime_minister[0], source[0], source[1])
+    ) is not None:
+        fetched = archived
+    else:
+        fetched = client.positions_held(*prime_minister)
+        histories[prime_minister] = fetched
+    terms = prime_ministers_terms(_pairs(fetched.value))
+    if not terms:
+        raise ShapeChanged(fetched.url, "the Prime Minister's position history gives no term")
+    return terms
+
+
+def _archived_positions(
+    connection: Connection, house: House, url: str, fetched_at: datetime
+) -> Fetched[list[Position]] | None:
+    body = connection.execute(
+        select(raw_response.c.body)
+        .where(raw_response.c.url == url, raw_response.c.fetched_at == fetched_at)
+        .order_by(raw_response.c.id.desc())
+        .limit(1)
+    ).scalar()
+    if body is None:
+        return None
+    return Fetched(url, fetched_at, parse_positions(house, url, body))
 
 
 def _pairs(history: list[Position]) -> list[tuple[str, str]]:
@@ -1657,9 +1838,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         action="store_true",
         help="load nothing unless today (IST) is a Sitting day by the loaded calendar",
     )
+    parser.add_argument(
+        "--all-offices",
+        action="store_true",
+        help="in the offices step, read every holder's position history again, however recently it was read",
+    )
     args = parser.parse_args(argv)
     if unknown := [step for step in args.steps if step not in STEPS]:
         parser.error(f"no such step: {', '.join(unknown)}")
+    if args.all_offices and "offices" not in (args.steps or STEPS):
+        parser.error("--all-offices needs the offices step")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     engine = make_engine(os.environ["DATABASE_URL"])
@@ -1683,7 +1871,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         load, what = STEPS[step]
         if step == "sessions":
             calendar = None  # This step replaces the calendar read above.
-        count = load_papers(engine, client, calendar) if step == "papers" else load(engine, client)
+        if step == "papers":
+            count = load_papers(engine, client, calendar)
+        elif step == "offices":
+            count = load_offices(engine, client, every_history=args.all_offices)
+        else:
+            count = load(engine, client)
         print(f"Loaded {count} {what}.")
 
 

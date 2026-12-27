@@ -1027,6 +1027,17 @@ def _parse_debate_dates(url: str, data: Any) -> list[date]:
         raise ShapeChanged(url, "a debate date is not yyyy-mm-dd") from e
 
 
+def parse_members(url: str, body: bytes) -> list[ListedMember]:
+    """Parse an archived Member list response body."""
+    return _parse_members(url, json.loads(body))
+
+
+def parse_positions(house: House, url: str, body: bytes) -> list[Position]:
+    """Parse an archived position history response body."""
+    field = "positionHeld" if house is House.LOK_SABHA else "position"
+    return _parse_positions(url, json.loads(body), field)
+
+
 def _parse_members(url: str, data: Any) -> list[ListedMember]:
     match data:
         case {"metaDatasDto": {"totalElements": int(total)}, "membersDtoList": list(entries)}:
