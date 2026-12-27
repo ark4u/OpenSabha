@@ -4,7 +4,7 @@ Records when each Lok Sabha item first appears on sansad.in during Session 9 (Si
 
 ## What one run asks
 
-Requests go one at a time, 2 seconds apart, with a User-Agent naming this project. At most 10 a run:
+Requests go one at a time, 2 seconds apart, with a User-Agent naming this project, over one kept-open connection. At most 10 a run, plus at most 4 retries (2 then 4 seconds apart, or as `Retry-After` asks) of requests that met a 429, 502, 503, 504, a timeout or a dropped connection:
 
 | Request | What it records |
 |---|---|
@@ -28,7 +28,7 @@ The earlier Sitting day changes from run to run, so every past Sitting of the mo
 | `first_seen_ist` | The time of the run that first saw it, in IST |
 | `source_url` | The PDF when sansad.in gives one; otherwise the sansad.in address that lists the item |
 
-`runs.csv`, one row per run: its time, what started it, how many requests were made and answered, how many new items it found, and any failures. A run fails the workflow, so GitHub emails the maintainer, when sansad.in answered none of its requests, or when an answer was not shaped as expected (the endpoints are undocumented and can change, ADR 0003); the other requests still run and their items are still saved. A request that fails on its own is only noted, since the next run asks again.
+`runs.csv`, one row per run: its time, what started it, how many requests were made and answered (a retried request counts once), how many new items it found, and any failures. A run fails the workflow, so GitHub emails the maintainer, when sansad.in answered none of its requests, or when an answer was not shaped as expected (the endpoints are undocumented and can change, ADR 0003); the other requests still run and their items are still saved. A request that still fails after its retries is only noted, since the next run asks again.
 
 First-seen times are upper bounds: an item can appear up to 15 minutes (or a GitHub scheduling delay) before the run that sees it. Items seen by the very first run were already there, so their delay is unknown. An item is recorded once, so a paper re-issued under the same date and kind (a new PDF for the same Bulletin, say) is not recorded again. Unlike the loader ADR 0003 describes, the logger keeps no raw responses: it records only what it saw and when.
 
