@@ -304,6 +304,7 @@ def test_a_connection_is_kept_through_a_pause_of_up_to_30_seconds(
 @pytest.mark.parametrize("module", ["doge.main", "doge.loader"])
 def test_the_api_and_the_loader_start_without_the_http_client_or_the_pdf_reader(module: str) -> None:
     script = f"import sys, {module}; print(sorted({{'httpx2', 'pypdf'}} & sys.modules.keys()))"
-    env = os.environ | {"DATABASE_URL": "postgresql+psycopg://nobody@localhost/none"}  # never connected to
+    # Never connected to: the API does not look for migrations to run.
+    env = os.environ | {"DATABASE_URL": "postgresql+psycopg://nobody@localhost/none", "DOGE_MIGRATE_ON_START": "0"}
     run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
     assert (run.returncode, run.stdout.strip()) == (0, "[]"), run.stderr
