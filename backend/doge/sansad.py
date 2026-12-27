@@ -75,13 +75,6 @@ class Transport(Protocol):
 # Passing trouble on sansad.in's side or on the way to it: worth asking again. Any other
 # status, a 403 or a 404 among them, is sansad.in's answer and is never asked for twice.
 RETRIED_STATUSES = frozenset({429, 502, 503, 504})
-RETRIED_ERRORS = (
-    httpx2.ConnectError,
-    httpx2.ConnectTimeout,
-    httpx2.ReadError,
-    httpx2.ReadTimeout,
-    httpx2.RemoteProtocolError,
-)
 # The wait before the first retry, doubled for the next: never shorter than the pause
 # SourceClient leaves between requests, so a retry asks no faster than the loader does.
 RETRY_WAIT_SECONDS = 2.0
@@ -92,7 +85,7 @@ class HttpTransport:
     """The real transport, naming the project in its User-Agent.
 
     It asks again, at most `max_retries` times, after passing trouble (RETRIED_STATUSES
-    and RETRIED_ERRORS); only the last answer is returned, and so archived.
+    and `retried_errors`); only the last answer is returned, and so archived.
 
     `timeout_seconds` bounds each wait on the network, `deadline_seconds` a whole get()
     with its retries. The deadline is checked as each piece of a body arrives, so a body
@@ -112,6 +105,14 @@ class HttpTransport:
         self.max_bytes = max_bytes
         self.max_retries = max_retries
         self.sleep = sleep
+        # Built here, not beside RETRIED_STATUSES: reading httpx2's errors imports it.
+        self.retried_errors = (
+            httpx2.ConnectError,
+            httpx2.ConnectTimeout,
+            httpx2.ReadError,
+            httpx2.ReadTimeout,
+            httpx2.RemoteProtocolError,
+        )
         self.http = httpx2.Client(
             headers={"User-Agent": USER_AGENT},
             # Longer than the default 5 s, which reading a PDF between two requests can outlast.
@@ -125,7 +126,7 @@ class HttpTransport:
             try:
                 answer, retry_after = self._ask(url, deadline)
             except httpx2.HTTPError as e:
-                if not isinstance(e, RETRIED_ERRORS) or not self._wait_to_retry(retries, deadline):
+                if not isinstance(e, self.retried_errors) or not self._wait_to_retry(retries, deadline):
                     raise FetchFailed(url, f"no answer ({type(e).__name__}: {e})") from e
             else:
                 if answer.status not in RETRIED_STATUSES or not self._wait_to_retry(retries, deadline, retry_after):
