@@ -1,6 +1,8 @@
 // A list of Questions: each one's subject, linked to its page, then its type and number,
 // and what the list does not already say: its Ministry, its answer date, its askers. The
-// subject is shown; the question and answer are linked from its page (ADR 0004).
+// subject is shown; the question and answer are linked from its page (ADR 0004). Lists as
+// long as this one do not prefetch: every page is rendered on request, so each link
+// scrolled past would cost a read API call.
 import Link from "next/link";
 import type { QuestionBrief } from "@/lib/api";
 import { formatShortDate } from "@/lib/dates";
@@ -31,7 +33,7 @@ export function QuestionList({
         ];
         return (
           <li key={q.slug}>
-            <Link className="lead" href={`/questions/${q.slug}`}>
+            <Link className="lead" href={`/questions/${q.slug}`} prefetch={false}>
               {q.subject}
             </Link>
             <small>{details.join(" · ")}</small>

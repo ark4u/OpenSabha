@@ -33,7 +33,7 @@ export default async function MemberPage(props: PageProps<"/members/[member]">) 
   return (
     <>
       <div className="entry">
-        <Photo photoKey={String(member.mpsno)} name={member.name} photo={photo} />
+        <Photo photoKey={member.person_slug} name={member.name} photo={photo} />
         <div>
           <h1 className="title">{member.name}</h1>
           <p className="mp-for">

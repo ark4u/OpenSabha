@@ -31,7 +31,9 @@ export function SittingAttendance({ attendance }: { attendance: DayAttendance })
             <ul className="list">
               {entries.map((e) => (
                 <li key={e.slug}>
-                  <Link href={`/members/${e.slug}`}>{e.name}</Link>
+                  <Link href={`/members/${e.slug}`} prefetch={false}>
+                    {e.name}
+                  </Link>
                   <small>{e.constituency}</small>
                 </li>
               ))}
