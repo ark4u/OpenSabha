@@ -1,11 +1,8 @@
 """The sansad.in client starts its requests at least 2 seconds apart without waiting
-longer than that takes, and what it needs only for asking is not loaded before it asks."""
+longer than that takes."""
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from datetime import datetime
 
 import pytest
@@ -68,9 +65,3 @@ def test_time_spent_between_requests_counts_towards_the_wait() -> None:
     client.photo("https://sansad.in/photo")
 
     assert transport.starts == [100.0, 102.0, 112.5]
-
-
-def test_the_api_and_the_loader_start_without_the_pdf_reader() -> None:
-    script = "import sys, doge.main, doge.loader; sys.exit('pypdf' in sys.modules)"
-    env = os.environ | {"DATABASE_URL": "postgresql+psycopg://nobody@localhost/none"}  # never connected to
-    assert subprocess.run([sys.executable, "-c", script], env=env).returncode == 0

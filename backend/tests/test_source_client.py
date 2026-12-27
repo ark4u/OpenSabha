@@ -1,12 +1,16 @@
 """The sansad.in client asks gently and archives every answer: as it came or, for
 Member answers, cut down to the fields DOGE keeps. Its real transport asks again after
-passing trouble, and gives up on an answer that is too slow or too big."""
+passing trouble, and gives up on an answer that is too slow or too big. What it needs only
+for asking or for reading a PDF is not loaded before then."""
 
 from __future__ import annotations
 
 import json
+import os
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -295,3 +299,11 @@ def test_a_connection_is_kept_through_a_pause_of_up_to_30_seconds(
     monkeypatch.setattr(time, "monotonic", lambda: real() + 60)
     transport.get(server.url)
     assert (server.requests, server.connections) == (3, 2)
+
+
+@pytest.mark.parametrize("module", ["doge.main", "doge.loader"])
+def test_the_api_and_the_loader_start_without_the_http_client_or_the_pdf_reader(module: str) -> None:
+    script = f"import sys, {module}; print(sorted({{'httpx2', 'pypdf'}} & sys.modules.keys()))"
+    env = os.environ | {"DATABASE_URL": "postgresql+psycopg://nobody@localhost/none"}  # never connected to
+    run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert (run.returncode, run.stdout.strip()) == (0, "[]"), run.stderr
