@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import re
+import threading
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,10 +25,12 @@ from sqlalchemy import (
     FromClause,
     Integer,
     Select,
+    Text,
     and_,
     any_,
     bindparam,
     case,
+    cast,
     exists,
     func,
     literal,
@@ -35,6 +38,7 @@ from sqlalchemy import (
     select,
     true,
 )
+from sqlalchemy.dialects.postgresql import distinct_on
 
 from doge import LOK_SABHA
 from doge.bills import Stage, text_as_introduced
@@ -799,6 +803,7 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
     app = FastAPI(title="DOGE read API")
     # It leaves JPEG, PNG and WebP bodies, the photos, as they are.
     app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
+    house_cache = _HouseCache()
 
     @app.get("/today")
     def get_today() -> Today:
@@ -989,20 +994,33 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
     @app.get("/states")
     def get_states() -> States:
         with engine.connect() as connection:
-            constituencies = _constituencies(connection)
+            rows = connection.execute(
+                select(
+                    constituency.c.state,
+                    func.count().label("constituencies"),
+                    func.count().filter(member.c.id.is_(None)).label("vacant"),
+                )
+                .select_from(constituency)
+                .outerjoin(
+                    member,
+                    and_(
+                        member.c.constituency_id == constituency.c.id,
+                        member.c.sitting,
+                        member.c.lok_sabha == LOK_SABHA,
+                    ),
+                )
+                .group_by(constituency.c.state)
+            ).all()
             sources = _list_sources(connection)
-        by_state: dict[str, list[ConstituencyWithMember]] = {}
-        for c in constituencies:
-            by_state.setdefault(c.state, []).append(c)
         return States(
             states=[
                 StateBrief(
-                    name=name,
-                    slug=slugify(name),
-                    constituencies=len(in_state),
-                    vacant=sum(c.member is None for c in in_state),
+                    name=row.state,
+                    slug=slugify(row.state),
+                    constituencies=row.constituencies,
+                    vacant=row.vacant,
                 )
-                for name, in_state in sorted(by_state.items())
+                for row in sorted(rows, key=lambda r: r.state)
             ],
             sources=sources,
         )
@@ -1055,16 +1073,15 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
                 connection, bill.c.in_charge_person_id == row.person_id, bill.c.kind == BillKind.PRIVATE_MEMBER
             )
             bills_sources = _bills_sources(connection, private_members_bills)
-            figures = _attendance_figures(connection)
-            figure = figures.get(row.member_id)
-            held = held_offices(connection)
+            att, qs = house_cache.member_snapshots(connection)
+            figure = att.figures.get(row.member_id)
             not_required = (
-                _not_required(connection, row.member_id, held.get(row.mpsno, []), offices)
+                _not_required(connection, row.member_id, qs.held.get(row.mpsno, []), offices)
                 if figure
                 else []
             )
-            data_up_to, source = _attendance_source(connection)
-            questions = _member_questions(connection, row.member_id, row.mpsno, offices, held)
+            data_up_to, source = att.data_up_to, att.source
+            questions = _member_questions(connection, row.member_id, row.mpsno, offices, qs)
         profile = profile_url(House.LOK_SABHA, row.mpsno)
         return Member(
             slug=row.slug,
@@ -1093,7 +1110,7 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
                     signed=figure.attendance.signed,
                     sittings=figure.attendance.sittings,
                     not_required=not_required,
-                    house_average=_house_average(figures.values()),
+                    house_average=att.house_average,
                     data_up_to=data_up_to,
                     source=source,
                 )
@@ -1129,10 +1146,11 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
                 .outerjoin(latest, true())
                 .where(member.c.constituency_id == found.id, member.c.lok_sabha == LOK_SABHA)
             ).all()
-            figures = _attendance_figures(connection)
-            published = _published_sittings(connection, figures.values())
+            att = house_cache.attendance(connection)
+            figures = att.figures
+            published = att.published
             sources = _list_sources(connection)
-            data_up_to, attendance_source = _attendance_source(connection)
+            data_up_to, attendance_source = att.data_up_to, att.source
         members = sorted(
             (
                 ConstituencyMember(
@@ -1443,15 +1461,15 @@ def _sitting_periods(connection: Connection, session: int | None = None) -> Sequ
 def _constituencies(connection: Connection, where: ColumnElement[bool] = true()) -> list[ConstituencyWithMember]:
     """Every Constituency, or those that `where` picks, with its sitting Member, or none
     while it is vacant, in order of state and then Constituency."""
-    latest = _latest_party()
+    latest = _latest_parties()
     rows = connection.execute(
         select(
             constituency.c.name.label("constituency"),
             constituency.c.state,
             member.c.slug,
             person.c.name,
-            latest.c.party,
-            latest.c.short_name,
+            party.c.name.label("party"),
+            party.c.short_name,
         )
         .outerjoin(
             member,
@@ -1462,7 +1480,8 @@ def _constituencies(connection: Connection, where: ColumnElement[bool] = true())
             ),
         )
         .outerjoin(person, person.c.mpsno == member.c.mpsno)
-        .outerjoin(latest, true())
+        .outerjoin(latest, latest.c.member_id == member.c.id)
+        .outerjoin(party, party.c.id == latest.c.party_id)
         .where(where)
         .order_by(constituency.c.state, constituency.c.name)
     ).all()
@@ -1486,6 +1505,17 @@ def _constituency(name: str, state: str) -> Constituency:
 def _constituency_slug(name: str, state: str) -> str:
     """A Constituency's address, as its Members' addresses end: "wayanad-keralam"."""
     return slugify(f"{name} {state}")
+
+
+def _latest_parties() -> FromClause:
+    """Each Member's latest Party snapshot id, picked once per Member before joining
+    `party` so only one row per Member is joined."""
+    return (
+        select(party_snapshot.c.member_id, party_snapshot.c.party_id)
+        .ext(distinct_on(party_snapshot.c.member_id))
+        .order_by(party_snapshot.c.member_id, party_snapshot.c.date.desc())
+        .subquery()
+    )
 
 
 def _latest_party() -> FromClause:
@@ -1759,6 +1789,254 @@ class _Counted:
 
     attendance: Attendance
     time: TimeInHouse
+
+
+@dataclass(frozen=True)
+class _AttendanceSnapshot:
+    figures: dict[int, _Counted]
+    house_average: HouseAverage | None
+    published: list[dt.date]
+    data_up_to: dt.date | None
+    source: Source | None
+
+
+@dataclass(frozen=True)
+class _QuestionsSnapshot:
+    held: dict[int, list[HeldOffice]]
+    figures: dict[int, _QuestionsCounted]
+    average: tuple[PerSitting, int] | None
+    loaded: QuestionsSource | None
+
+
+def _source_version(
+    connection: Connection, *, include_questions: bool
+) -> tuple[tuple[Any, ...], dt.datetime | None, int, tuple[Any, ...] | None, dt.datetime | None, int]:
+    """One round-trip version check covering every table read by the cached House-wide
+    aggregates. Attendance and Questions rows are tracked by their `record_source` entries
+    (written atomically in the loader's transaction); the smaller dimension tables are
+    hashed directly so any change invalidates the cache immediately."""
+    att_src = record_source.c.record_type.startswith(ATTENDANCE_SOURCES)
+    q_src = record_source.c.record_type.startswith(QUESTIONS_SOURCES)
+    mem = (
+        select(
+            func.count().label("mem_count"),
+            func.bit_xor(
+                func.hashtextextended(
+                    func.concat(cast(member.c.id, Text), "|", cast(member.c.mpsno, Text), "|", cast(member.c.lok_sabha, Text)),
+                    0,
+                )
+            ).label("mem_hash"),
+        )
+        .subquery()
+    )
+    rs = (
+        select(
+            func.count().filter(att_src).label("att_count"),
+            func.min(record_source.c.fetched_at).filter(att_src).label("att_fetched"),
+            func.max(record_source.c.fetched_at).filter(att_src).label("att_max_fetched"),
+            func.bit_xor(
+                func.hashtextextended(
+                    func.concat(record_source.c.record_type, "|", cast(record_source.c.fetched_at, Text)),
+                    0,
+                )
+            )
+            .filter(att_src)
+            .label("att_hash"),
+            func.count().filter(q_src).label("q_count"),
+            func.min(record_source.c.fetched_at).filter(q_src).label("q_fetched"),
+            func.max(record_source.c.fetched_at).filter(q_src).label("q_max_fetched"),
+            func.bit_xor(
+                func.hashtextextended(
+                    func.concat(record_source.c.record_type, "|", cast(record_source.c.fetched_at, Text)),
+                    0,
+                )
+            )
+            .filter(q_src)
+            .label("q_hash"),
+        )
+        .subquery()
+    )
+    if not include_questions:
+        row = connection.execute(select(rs, mem).select_from(rs.join(mem, true()))).one()
+        att_version: tuple[Any, ...] = (
+            row.att_count,
+            row.att_fetched,
+            row.att_max_fetched,
+            row.att_hash,
+            row.mem_count,
+            row.mem_hash,
+        )
+        return att_version, row.att_fetched, row.att_count, None, row.q_fetched, row.q_count
+
+    sit = (
+        select(
+            func.count().label("sit_count"),
+            func.max(sitting.c.date).label("sit_max_date"),
+            func.bit_xor(func.hashtextextended(cast(sitting.c.date, Text), 0)).label("sit_hash"),
+        )
+        .where(sitting.c.lok_sabha == LOK_SABHA)
+        .subquery()
+    )
+    off = (
+        select(
+            func.count().label("off_count"),
+            func.max(office.c.fetched_at).label("off_max_fetched"),
+            func.bit_xor(
+                func.hashtextextended(
+                    func.concat(
+                        cast(office.c.id, Text),
+                        "|",
+                        cast(office.c.person_id, Text),
+                        "|",
+                        office.c.kind,
+                        "|",
+                        func.coalesce(office.c.level, ""),
+                        "|",
+                        cast(office.c.first_date, Text),
+                        "|",
+                        func.coalesce(cast(office.c.last_date, Text), ""),
+                    ),
+                    0,
+                )
+            ).label("off_hash"),
+        )
+        .subquery()
+    )
+    per = (
+        select(
+            func.count().label("per_count"),
+            func.bit_xor(
+                func.hashtextextended(
+                    func.concat(cast(person.c.id, Text), "|", func.coalesce(cast(person.c.mpsno, Text), "")),
+                    0,
+                )
+            ).label("per_hash"),
+        )
+        .subquery()
+    )
+    row = connection.execute(
+        select(rs, mem, sit, off, per).select_from(
+            rs.join(mem, true()).join(sit, true()).join(off, true()).join(per, true())
+        )
+    ).one()
+    att_version = (
+        row.att_count,
+        row.att_fetched,
+        row.att_max_fetched,
+        row.att_hash,
+        row.mem_count,
+        row.mem_hash,
+    )
+    q_version: tuple[Any, ...] = (
+        att_version,
+        row.q_count,
+        row.q_fetched,
+        row.q_max_fetched,
+        row.q_hash,
+        row.sit_count,
+        row.sit_max_date,
+        row.sit_hash,
+        row.off_count,
+        row.off_max_fetched,
+        row.off_hash,
+        row.per_count,
+        row.per_hash,
+    )
+    return att_version, row.att_fetched, row.att_count, q_version, row.q_fetched, row.q_count
+
+
+class _HouseCache:
+    """Per-app in-process cache of House-wide attendance and question aggregates, keyed on
+    the versions of every source table they read. Uses a lock so concurrent cold requests
+    do not stampede the database."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._att_key: tuple[Any, ...] | None = None
+        self._att_value: _AttendanceSnapshot | None = None
+        self._q_key: tuple[Any, ...] | None = None
+        self._q_value: _QuestionsSnapshot | None = None
+
+    def _build_attendance(
+        self, connection: Connection, att_fetched: dt.datetime | None
+    ) -> _AttendanceSnapshot:
+        figures = _attendance_figures(connection)
+        published = _published_sittings(connection, figures.values())
+        data_up_to = max((f.time.last_sitting for f in figures.values()), default=None)
+        source = (
+            Source(credit=CREDIT, url=ATTENDANCE_PAGE, fetched_at=att_fetched.astimezone(IST))
+            if data_up_to is not None and att_fetched is not None
+            else None
+        )
+        if data_up_to is None or source is None:
+            data_up_to = None
+        return _AttendanceSnapshot(
+            figures=figures,
+            house_average=_house_average(figures.values()),
+            published=published,
+            data_up_to=data_up_to,
+            source=source,
+        )
+
+    def _build_questions(
+        self,
+        connection: Connection,
+        q_fetched: dt.datetime | None,
+        attendance_figures: Mapping[int, _Counted],
+    ) -> _QuestionsSnapshot:
+        held = held_offices(connection)
+        figures, data_up_to = _question_figures_with_date(connection, held, attendance_figures)
+        loaded = (
+            QuestionsSource(
+                data_up_to=data_up_to,
+                source=Source(credit=CREDIT, url=QUESTIONS_PAGE, fetched_at=q_fetched.astimezone(IST)),
+            )
+            if data_up_to is not None and q_fetched is not None
+            else None
+        )
+        return _QuestionsSnapshot(
+            held=held,
+            figures=figures,
+            average=questions_house_average(f.questions for f in figures.values()),
+            loaded=loaded,
+        )
+
+    def attendance(self, connection: Connection) -> _AttendanceSnapshot:
+        att_version, att_fetched, att_count, _, _, _ = _source_version(connection, include_questions=False)
+        if att_count == 0:
+            return self._build_attendance(connection, att_fetched)
+        with self._lock:
+            if self._att_key == att_version and self._att_value is not None:
+                return self._att_value
+            built = self._build_attendance(connection, att_fetched)
+            self._att_key = att_version
+            self._att_value = built
+            return built
+
+    def member_snapshots(self, connection: Connection) -> tuple[_AttendanceSnapshot, _QuestionsSnapshot]:
+        att_version, att_fetched, att_count, q_version, q_fetched, q_count = _source_version(
+            connection, include_questions=True
+        )
+        if att_count == 0:
+            att = self._build_attendance(connection, att_fetched)
+            qs = self._build_questions(connection, q_fetched, att.figures)
+            return att, qs
+        with self._lock:
+            if self._att_key == att_version and self._att_value is not None:
+                att = self._att_value
+            else:
+                att = self._build_attendance(connection, att_fetched)
+                self._att_key = att_version
+                self._att_value = att
+            if q_count == 0:
+                return att, self._build_questions(connection, q_fetched, att.figures)
+            if self._q_key == q_version and self._q_value is not None:
+                qs = self._q_value
+            else:
+                qs = self._build_questions(connection, q_fetched, att.figures)
+                self._q_key = q_version
+                self._q_value = qs
+            return att, qs
 
 
 def _attendance_figures(connection: Connection) -> dict[int, _Counted]:
@@ -2107,20 +2385,44 @@ def _question_figures(connection: Connection, held: Mapping[int, list[HeldOffice
     One Member's page needs the whole House's figures for the average, so Postgres totals
     each Member's Questions, and only a Member whose total may include some that do not
     count, because of an Office or their time in the House, is counted day by day."""
+    figures, _ = _question_figures_with_date(connection, held)
+    return figures
+
+
+def _question_figures_with_date(
+    connection: Connection,
+    held: Mapping[int, list[HeldOffice]],
+    attendance_figures: Mapping[int, _Counted] | None = None,
+) -> tuple[dict[int, _QuestionsCounted], dt.date | None]:
     answered = sorted(
         connection.execute(select(question.c.answer_date).distinct().where(question.c.lok_sabha == LOK_SABHA)).scalars()
     )
     sittings = set(connection.execute(select(sitting.c.date).where(sitting.c.lok_sabha == LOK_SABHA)).scalars())
-    times = connection.execute(
-        _in_this_house(
-            select(
-                attendance.c.member_id,
-                member.c.mpsno,
-                func.min(attendance.c.date).label("first_sitting"),
-                func.max(attendance.c.date).label("last_sitting"),
-            )
-        ).group_by(attendance.c.member_id, member.c.mpsno)
-    ).all()
+    if attendance_figures is not None:
+        mpsno_by_id = dict(
+            connection.execute(
+                select(member.c.id, member.c.mpsno).where(member.c.lok_sabha == LOK_SABHA)
+            ).all()
+        )
+        times = [
+            (member_id, mpsno_by_id[member_id], counted.time.first_sitting, counted.time.last_sitting)
+            for member_id, counted in attendance_figures.items()
+            if member_id in mpsno_by_id
+        ]
+    else:
+        times = [
+            (row.member_id, row.mpsno, row.first_sitting, row.last_sitting)
+            for row in connection.execute(
+                _in_this_house(
+                    select(
+                        attendance.c.member_id,
+                        member.c.mpsno,
+                        func.min(attendance.c.date).label("first_sitting"),
+                        func.max(attendance.c.date).label("last_sitting"),
+                    )
+                ).group_by(attendance.c.member_id, member.c.mpsno)
+            ).all()
+        ]
     totals = {
         row.member_id: row
         for row in connection.execute(
@@ -2141,34 +2443,34 @@ def _question_figures(connection: Connection, held: Mapping[int, list[HeldOffice
     }
     # The Members whose total may include Questions their figure leaves out.
     partly_counted = {
-        row.member_id
-        for row in times
-        if (total := totals.get(row.member_id))
+        member_id
+        for member_id, mpsno, first_sitting, last_sitting in times
+        if (total := totals.get(member_id))
         and (
-            excluding.get(row.mpsno)
-            or total.first_answer < row.first_sitting
-            or total.last_answer > row.last_sitting
+            excluding.get(mpsno)
+            or total.first_answer < first_sitting
+            or total.last_answer > last_sitting
         )
     }
     by_day = _questions_by_day(connection, partly_counted) if partly_counted else {}
     # Most Members share their time in the House, and so what they are measured over.
     measured_over: dict[tuple[dt.date, dt.date, tuple[HeldOffice, ...]], QuestionsMeasured] = {}
     figures = {}
-    for row in times:
-        time = (row.first_sitting, row.last_sitting, excluding.get(row.mpsno, ()))
+    for member_id, mpsno, first_sitting, last_sitting in times:
+        time = (first_sitting, last_sitting, excluding.get(mpsno, ()))
         measured = measured_over.get(time)
         if measured is None:
-            days = [day for day in answered if row.first_sitting <= day <= row.last_sitting]
+            days = [day for day in answered if first_sitting <= day <= last_sitting]
             measured = measured_over[time] = questions_measured_over(days, sittings, time[2])
-        total = totals.get(row.member_id)
-        if row.member_id in partly_counted:
-            counted = count_questions(by_day.get(row.member_id, []), measured)
+        total = totals.get(member_id)
+        if member_id in partly_counted:
+            counted = count_questions(by_day.get(member_id, []), measured)
         elif total:
             counted = Questions(total.starred, total.unstarred, len(measured.sittings))
         else:
             counted = Questions(0, 0, len(measured.sittings))
-        figures[row.member_id] = _QuestionsCounted(counted, measured)
-    return figures
+        figures[member_id] = _QuestionsCounted(counted, measured)
+    return figures, (answered[-1] if answered else None)
 
 
 def _questions_by_day(
@@ -2187,12 +2489,11 @@ def _questions_by_day(
 
 
 def _member_questions(
-    connection: Connection, member_id: int, mpsno: int, offices: list[Office], held: Mapping[int, list[HeldOffice]]
+    connection: Connection, member_id: int, mpsno: int, offices: list[Office], snapshot: _QuestionsSnapshot
 ) -> MemberQuestions | None:
     """A Member's Questions beside the House average, with every Question they are named on."""
-    loaded = _questions_source(connection)
-    figures = _question_figures(connection, held)
-    counted = figures.get(member_id)
+    loaded = snapshot.loaded
+    counted = snapshot.figures.get(member_id)
     if loaded is None or counted is None:
         return None
     figure, measured = counted.questions, counted.measured
@@ -2207,7 +2508,7 @@ def _member_questions(
             exists().where(other.c.question_id == question_asker.c.question_id, other.c.member_id != member_id),
         )
     ).scalar_one()
-    average = questions_house_average(f.questions for f in figures.values())
+    average = snapshot.average
     source = _source(connection, questions_source(mpsno))
     return MemberQuestions(
         asked=figure.asked,
