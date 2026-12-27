@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from sqlalchemy import Engine, Text, delete, func, insert, literal_column, selec
 from doge import loader
 from doge.db import attendance, member, party_snapshot, raw_response, sitting
 from doge.loader import load_attendance, load_members, load_sessions
-from doge.sansad import SavedResponse, ShapeChanged
+from doge.sansad import AttendanceDayCount, SavedResponse, ShapeChanged
 from tests.conftest import (
     ATTENDANCE,
     ATTENDANCE_LIST,
@@ -40,6 +41,33 @@ from tests.conftest import (
 
 DHARMAPURI = "/members/5814-dharmapuri-tamil-nadu"  # Mani A
 MANI_A = 5814
+MONTHWISE = "getMemberAttendanceMonthWise"
+
+
+def monthwise_url(session: int) -> str:
+    return f"https://sansad.in/api_ls/member/getMemberAttendanceMonthWise?loksabha=18&session={session}&locale=en"
+
+
+def monthwise_from(answers: list[SavedResponse], *, when: str = "2026-12-19 05:30") -> list[SavedResponse]:
+    """MonthWise summary answers matching a set of attendance lists: counts only S and NS."""
+    by_session: dict[int, list[dict[str, Any]]] = {}
+    for answer in answers:
+        session = int(answer.url.split("session=")[1].split("&")[0])
+        counts = Counter(e["attendanceStatus"] for e in answer.body)
+        by_session.setdefault(session, []).append(
+            {"dateOfAttendance": day_of(answer.url), "presentCount": counts["S"], "absentCount": counts["NS"]}
+        )
+    return [
+        SavedResponse(monthwise_url(session), at(when).now(), 200, body=rows)
+        for session, rows in sorted(by_session.items())
+    ]
+
+
+def summaries_archived(engine: Engine) -> list[int]:
+    """The Session of each MonthWise summary asked for so far, in the order asked."""
+    asked = select(raw_response.c.url).where(raw_response.c.url.contains(MONTHWISE)).order_by(raw_response.c.id)
+    with engine.connect() as connection:
+        return [int(url.split("session=")[1].split("&")[0]) for url in connection.execute(asked).scalars()]
 
 
 def day_list(day: str) -> SavedResponse:
@@ -288,8 +316,10 @@ def test_the_next_day_s_run_reads_no_settled_list_and_writes_no_entry(
         loaded, written = stored(engine), written_in(engine)
         page, sitting_page = site.get(DHARMAPURI, FETCHED), site.get("/sittings/2025-02-03", FETCHED)
 
+        site.transport.saved = [*monthwise_from(saved_attendance()), *site.transport.saved]
         assert read_again(site, "2026-12-19 05:30") == []
 
+    assert summaries_archived(engine) == list(range(1, 9))
     assert (stored(engine), written_in(engine)) == (loaded, written)
     # The pages still date the lists by when they were really read.
     assert site.get(DHARMAPURI, FETCHED) == page
@@ -423,3 +453,118 @@ def test_all_attendance_without_the_attendance_step_is_refused(capsys: pytest.Ca
     with pytest.raises(SystemExit):
         loader.main(["papers", "--all-attendance"])
     assert "--all-attendance needs the attendance step" in capsys.readouterr().err
+
+
+def test_monthwise_summary_counts_exclude_ns_at_and_nr_and_match_every_fixture_sitting(engine: Engine) -> None:
+    answers = saved_attendance()
+    # Session 1, 2, 4 and 7 all contain NS@ entries in the saved fixtures.
+    assert any(e["attendanceStatus"] == "NS@" for a in answers if "session=1&" in a.url for e in a.body)
+    assert any(e["attendanceStatus"] == "NR" for a in answers if "session=1&" in a.url for e in a.body)
+    site = Site(engine, *monthwise_from(answers))
+    client = site.client(FETCHED)
+    for session in range(1, 9):
+        summary = client.attendance_session_counts(session).value
+        for answer in (a for a in answers if f"session={session}&" in a.url):
+            counts = Counter(e["attendanceStatus"] for e in answer.body)
+            assert summary[date.fromisoformat(day_of(answer.url))] == AttendanceDayCount(counts["S"], counts["NS"])
+
+
+def test_monthwise_summary_detects_retroactive_edit_on_old_sitting_the_next_day(engine: Engine) -> None:
+    site = recorded(engine)
+    signed, written = site.get(DHARMAPURI, FETCHED)["attendance"]["signed"], written_in(engine)
+    # Pick a settled Sitting well over 30 days before 2026-12-19 where Mani A was coded NS.
+    corrected_day = next(d for d in days_coded(MANI_A, "NS") if d < "2026-11-01")
+    answers = saved_attendance()
+    corrected = next(a for a in answers if day_of(a.url) == corrected_day)
+    line(corrected, MANI_A)["attendanceStatus"] = "S"
+
+    site.transport.saved = [*monthwise_from(answers), corrected, *site.transport.saved]
+    assert read_again(site, "2026-12-19 05:30") == [corrected_day]
+    assert summaries_archived(engine) == list(range(1, 9))
+
+    after = site.get(DHARMAPURI, FETCHED)["attendance"]
+    assert after["signed"] == signed + 1
+    now = written_in(engine)
+    assert [day for day in written if now[day] != written[day]] == [corrected_day]
+
+    # Once updated, the next day reads no detail lists again.
+    assert read_again(site, "2026-12-20 05:30") == []
+
+
+def test_monthwise_summary_ignores_ns_at_s_star_and_s_hash_in_stored_counts(engine: Engine) -> None:
+    answers = saved_attendance()
+    # Flip a stored S entry on an old Sitting to S* and another to S#, and keep the summary
+    # counting only S and NS; verify the detector treats S* and S# as distinct from S/NS.
+    target = "2025-02-03"
+    edited = next(a for a in answers if day_of(a.url) == target)
+    signed_entries = [e for e in edited.body if e["attendanceStatus"] == "S"]
+    signed_entries[0]["attendanceStatus"] = "S*"
+    signed_entries[1]["attendanceStatus"] = "S#"
+    site = recorded(engine, edited)
+    site.transport.saved = [*monthwise_from(answers), *site.transport.saved]
+
+    assert read_again(site, "2026-12-19 05:30") == []
+    assert summaries_archived(engine) == list(range(1, 9))
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        SavedResponse(monthwise_url(1), at("2026-12-19 05:30").now(), 503, body={"error": "unavailable"}),
+        SavedResponse(monthwise_url(1), at("2026-12-19 05:30").now(), 200, body={"unexpected": []}),
+        SavedResponse(
+            monthwise_url(1),
+            at("2026-12-19 05:30").now(),
+            200,
+            body=[{"dateOfAttendance": "2024/06/24", "presentCount": 445, "absentCount": 31}],
+        ),
+        SavedResponse(
+            monthwise_url(1),
+            at("2026-12-19 05:30").now(),
+            200,
+            body=[{"dateOfAttendance": "2024-06-24", "presentCount": True, "absentCount": 31}],
+        ),
+        SavedResponse(
+            monthwise_url(1),
+            at("2026-12-19 05:30").now(),
+            200,
+            body=[{"dateOfAttendance": "2024-06-24", "presentCount": -1, "absentCount": 31}],
+        ),
+        SavedResponse(
+            monthwise_url(1),
+            at("2026-12-19 05:30").now(),
+            200,
+            body=[
+                {"dateOfAttendance": "2024-06-24", "presentCount": 445, "absentCount": 31},
+                {"dateOfAttendance": "2024-06-24", "presentCount": 444, "absentCount": 32},
+            ],
+        ),
+    ],
+)
+def test_monthwise_summary_error_or_shape_change_falls_back_without_failing(
+    engine: Engine, caplog: pytest.LogCaptureFixture, bad_response: SavedResponse
+) -> None:
+    site = recorded(engine)
+    others = [r for r in monthwise_from(saved_attendance()) if not r.url.endswith("session=1&locale=en")]
+    site.transport.saved = [bad_response, *others, *site.transport.saved]
+
+    with caplog.at_level(logging.WARNING, logger="doge.loader"):
+        assert read_again(site, "2026-12-19 05:30") == []
+
+    assert any("Could not read attendance summary for Session 1" in m for m in caplog.messages)
+
+
+def test_monthwise_summary_missing_a_sitting_refetches_that_sitting(
+    engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    site = recorded(engine)
+    summaries = monthwise_from(saved_attendance())
+    missing_day = "2025-02-03"
+    session_4 = next(s for s in summaries if s.url.endswith("session=4&locale=en"))
+    session_4.body[:] = [row for row in session_4.body if row["dateOfAttendance"] != missing_day]
+    site.transport.saved = [*summaries, *site.transport.saved]
+
+    with caplog.at_level(logging.WARNING, logger="doge.loader"):
+        assert read_again(site, "2026-12-19 05:30") == [missing_day]
+
+    assert any(f"has no entry for Sitting {missing_day}" in m for m in caplog.messages)

@@ -41,7 +41,8 @@ The attendance step, in the daily refresh, reads a Sitting's attendance list if 
 - no entry of it is stored: a new Sitting, or a list not yet published;
 - the Sitting is within the past 14 days (`ATTENDANCE_LOOK_BACK`);
 - its list was last read 7 or more days ago (`ATTENDANCE_RECHECK`), by date in IST;
-- a Member with no entries at all was first loaded on or after the day it was last read, so it may name them and have left them out.
+- a Member with no entries at all was first loaded on or after the day it was last read, so it may name them and have left them out;
+- its Session's MonthWise summary (`api_ls/member/getMemberAttendanceMonthWise`, one ~1.5 KB request per Session with settled Sittings) reports a different `S` (`presentCount`) or `NS` (`absentCount`) count than what is stored, catching retroactive edits the next day (if the summary fails or changes shape, the loader logs a warning and falls back to the weekly recheck).
 
 It works out the other Sittings from their stored entries, and writes only the Sittings whose entries changed. So a correction to an older register is taken in within a week, as long as the refresh runs daily. Lists last read on the same day fall due together:
 

@@ -631,9 +631,12 @@ def load_attendance(engine: Engine, client: SourceClient, every_list: bool = Fal
     the offices step to check the register against the Offices held.
 
     A run leaves unread the lists that `_lists_to_keep` finds settled, and works from their
-    stored entries; with `every_list` it reads them all. The checks below always cover
-    every Sitting, except that entries put down to no Member are reported only from the
-    lists the run read. Only Sittings whose entries changed are written.
+    stored entries; with `every_list` it reads them all. Before skipping settled lists, it
+    checks each Session's MonthWise `S`/`NS` counts and reads again at once any settled
+    Sitting whose counts differ (falling back to the weekly recheck if the summary fails).
+    The checks below always cover every Sitting, except that entries put down to no Member
+    are reported only from the lists the run read. Only Sittings whose entries changed are
+    written.
 
     A Member's time in the House runs from their first to their last Sitting in these
     lists. Where the lists, the Member list, the position histories and the Offices
@@ -671,6 +674,8 @@ def load_attendance(engine: Engine, client: SourceClient, every_list: bool = Fal
     if not sittings:
         log.warning("No Sittings are loaded, so no Attendance is: run the sessions step first")
         return 0
+    if kept:
+        kept -= _changed_by_summary(client, sittings, kept, stored)
     lists = {row.date: client.attendance(row.session, row.date) for row in sittings if row.date not in kept}
     log.info("Read the attendance lists of %d of %d Sittings", len(lists), len(sittings))
 
@@ -762,6 +767,50 @@ def _lists_to_keep(
         and today - read < ATTENDANCE_RECHECK
         and read > newest
     }
+
+
+def _changed_by_summary(
+    client: SourceClient,
+    sittings: Sequence[Any],
+    kept: set[date],
+    stored: Mapping[date, Mapping[int, str]],
+) -> set[date]:
+    """The settled Sittings in `kept` whose stored `S`/`NS` counts differ from sansad.in's
+    MonthWise summary for their Session, so they are read again today instead of waiting
+    for ATTENDANCE_RECHECK. A Session whose summary fails to load or changes shape logs a
+    warning and falls back to the weekly recheck."""
+    sessions = sorted({row.session for row in sittings if row.date in kept})
+    changed: set[date] = set()
+    for session in sessions:
+        try:
+            summary = client.attendance_session_counts(session).value
+        except SourceError as e:
+            log.warning(
+                "Could not read attendance summary for Session %d (%s); falling back to weekly recheck",
+                session, e.detail,
+            )  # fmt: skip
+            continue
+        for row in sittings:
+            if row.session != session or row.date not in kept:
+                continue
+            expected = summary.get(row.date)
+            if expected is None:
+                log.warning(
+                    "Attendance summary for Session %d has no entry for Sitting %s; reading its list again",
+                    session, row.date,
+                )  # fmt: skip
+                changed.add(row.date)
+                continue
+            counts = Counter(stored[row.date].values())
+            present, absent = counts[AttendanceCode.SIGNED.value], counts[AttendanceCode.NOT_SIGNED.value]
+            if (present, absent) != (expected.present, expected.absent):
+                log.info(
+                    "Sitting %s attendance counts changed (stored S=%d, NS=%d; summary S=%d, NS=%d); "
+                    "reading its list again",
+                    row.date, present, absent, expected.present, expected.absent,
+                )  # fmt: skip
+                changed.add(row.date)
+    return changed
 
 
 def _report_unplaced(entry: AttendanceEntry, day: date, memberships: int) -> None:
