@@ -29,7 +29,26 @@ from typing import Any
 
 import psycopg
 from psycopg import sql
-from sqlalchemy import Column, Connection, Engine, Table, delete, func, insert, or_, select, update
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Connection,
+    DateTime,
+    Engine,
+    Integer,
+    Table,
+    Text,
+    bindparam,
+    column,
+    delete,
+    func,
+    insert,
+    or_,
+    select,
+    tuple_,
+    update,
+    values,
+)
 from sqlalchemy.dialects.postgresql import insert as upsert
 
 from doge import CONSTITUENCIES, FIRST_SITTING, LOK_SABHA
@@ -325,26 +344,80 @@ def load_members(engine: Engine, client: SourceClient) -> int:
     with engine.begin() as connection:
         short_names = {m.party.name: m.party.short_name for m in members.value}
         party_rows = [{"name": name, "short_name": short_names[name]} for name in sorted(short_names)]
-        party_ids = {
-            name: id_ for (name,), id_ in _upsert_ids(connection, party, key=("name",), rows=party_rows).items()
+        existing_parties = {
+            row.name: (row.id, row.short_name)
+            for row in connection.execute(select(party.c.id, party.c.name, party.c.short_name))
         }
-        person_upsert = upsert(person).values(
-            [
-                {"mpsno": m.mpsno, "name": m.name, "lok_sabhas": list(m.lok_sabhas), "photo_url": m.photo_url}
-                for m in {m.mpsno: m for m in members.value}.values()
-            ]
-        )
-        connection.execute(
-            person_upsert.on_conflict_do_update(
-                index_elements=["mpsno"],
-                set_={column: person_upsert.excluded[column] for column in ("name", "lok_sabhas", "photo_url")},
+        party_ids = {name: id_ for name, (id_, _) in existing_parties.items()}
+        new_parties = [row for row in party_rows if row["name"] not in existing_parties]
+        if new_parties:
+            for name, id_ in connection.execute(insert(party).returning(party.c.name, party.c.id), new_parties):
+                party_ids[name] = id_
+        changed_parties = [
+            {"b_id": existing_parties[row["name"]][0], "b_short_name": row["short_name"]}
+            for row in party_rows
+            if row["name"] in existing_parties and row["short_name"] != existing_parties[row["name"]][1]
+        ]
+        if changed_parties:
+            connection.execute(
+                update(party)
+                .where(party.c.id == bindparam("b_id"))
+                .values(short_name=bindparam("b_short_name")),
+                changed_parties,
             )
-        )
-        constituency_ids = _upsert_ids(
-            connection, constituency, key=("state", "name"), rows=[{"state": s, "name": n} for s, n in slugs]
-        )
+
+        listed_persons = {m.mpsno: m for m in members.value}
+        existing_persons = {
+            row.mpsno: (row.name, row.lok_sabhas, row.photo_url)
+            for row in connection.execute(
+                select(person.c.mpsno, person.c.name, person.c.lok_sabhas, person.c.photo_url).where(
+                    person.c.mpsno.in_(listed_persons)
+                )
+            )
+        }
+        new_persons = [
+            {"mpsno": m.mpsno, "name": m.name, "lok_sabhas": list(m.lok_sabhas), "photo_url": m.photo_url}
+            for mpsno, m in listed_persons.items()
+            if mpsno not in existing_persons
+        ]
+        if new_persons:
+            connection.execute(insert(person), new_persons)
+        changed_persons = [
+            {
+                "b_mpsno": m.mpsno,
+                "b_name": m.name,
+                "b_lok_sabhas": list(m.lok_sabhas),
+                "b_photo_url": m.photo_url,
+            }
+            for mpsno, m in listed_persons.items()
+            if mpsno in existing_persons
+            and existing_persons[mpsno] != (m.name, list(m.lok_sabhas), m.photo_url)
+        ]
+        if changed_persons:
+            connection.execute(
+                update(person)
+                .where(person.c.mpsno == bindparam("b_mpsno"))
+                .values(
+                    name=bindparam("b_name"),
+                    lok_sabhas=bindparam("b_lok_sabhas"),
+                    photo_url=bindparam("b_photo_url"),
+                ),
+                changed_persons,
+            )
+
+        constituency_ids = {
+            (row.state, row.name): row.id
+            for row in connection.execute(select(constituency.c.id, constituency.c.state, constituency.c.name))
+        }
+        new_constituencies = [{"state": s, "name": n} for s, n in slugs if (s, n) not in constituency_ids]
+        if new_constituencies:
+            for id_, state, name in connection.execute(
+                insert(constituency).returning(constituency.c.id, constituency.c.state, constituency.c.name),
+                new_constituencies,
+            ):
+                constituency_ids[(state, name)] = id_
         # More would mean two answers write one Constituency or state differently.
-        known = connection.execute(select(func.count()).select_from(constituency)).scalar_one()
+        known = len(constituency_ids)
         if known > CONSTITUENCIES:
             new = sorted(f"{name}, {state}" for (state, name) in slugs if (state, name) not in listed)
             raise ShapeChanged(
@@ -352,27 +425,70 @@ def load_members(engine: Engine, client: SourceClient) -> int:
                 f"the lists name {known} Constituencies, more than the {CONSTITUENCIES} there are; "
                 f"vacant ones named: {'; '.join(new)}",
             )
-        connection.execute(update(member).where(member.c.lok_sabha == LOK_SABHA).values(sitting=False))
-        member_upsert = upsert(member).values(
-            [
-                {
-                    "lok_sabha": LOK_SABHA,
-                    "mpsno": m.mpsno,
-                    "constituency_id": constituency_ids[(m.state, m.constituency)],
-                    "slug": f"{m.mpsno}-{slugs[(m.state, m.constituency)]}",
-                    "sitting": m.sitting,
-                    "listed_at": members.fetched_at,
-                }
-                for m in members.value
-            ]
-        )
-        member_rows = connection.execute(
-            member_upsert.on_conflict_do_update(
-                index_elements=["lok_sabha", "mpsno", "constituency_id"],
-                set_={column: member_upsert.excluded[column] for column in ("slug", "sitting", "listed_at")},
-            ).returning(member.c.mpsno, member.c.constituency_id, member.c.id)
-        ).all()
-        member_ids = {(mpsno, constituency_id): id_ for mpsno, constituency_id, id_ in member_rows}
+
+        existing_members = {
+            (row.mpsno, row.constituency_id): (row.id, row.slug, row.sitting, row.listed_at)
+            for row in connection.execute(
+                select(
+                    member.c.id,
+                    member.c.mpsno,
+                    member.c.constituency_id,
+                    member.c.slug,
+                    member.c.sitting,
+                    member.c.listed_at,
+                ).where(member.c.lok_sabha == LOK_SABHA)
+            )
+        }
+        member_ids = {key: row[0] for key, row in existing_members.items()}
+        listed_keys: set[tuple[int, int]] = set()
+        new_members: list[dict[str, Any]] = []
+        changed_members: list[tuple[int, str, bool, datetime]] = []
+        for m in members.value:
+            key = (m.mpsno, constituency_ids[(m.state, m.constituency)])
+            listed_keys.add(key)
+            slug = f"{m.mpsno}-{slugs[(m.state, m.constituency)]}"
+            existing_member = existing_members.get(key)
+            if existing_member is None:
+                new_members.append(
+                    {
+                        "lok_sabha": LOK_SABHA,
+                        "mpsno": m.mpsno,
+                        "constituency_id": key[1],
+                        "slug": slug,
+                        "sitting": m.sitting,
+                        "listed_at": members.fetched_at,
+                    }
+                )
+            elif existing_member[1:] != (slug, m.sitting, members.fetched_at):
+                changed_members.append((existing_member[0], slug, m.sitting, members.fetched_at))
+        left_ids = [
+            row[0] for key, row in existing_members.items() if key not in listed_keys and row[2]
+        ]
+        if left_ids:
+            connection.execute(update(member).where(member.c.id.in_(left_ids)).values(sitting=False))
+        if new_members:
+            for mpsno, constituency_id, id_ in connection.execute(
+                insert(member).returning(member.c.mpsno, member.c.constituency_id, member.c.id), new_members
+            ):
+                member_ids[(mpsno, constituency_id)] = id_
+        if changed_members:
+            member_changes = values(
+                column("id", Integer),
+                column("slug", Text),
+                column("sitting", Boolean),
+                column("listed_at", DateTime(timezone=True)),
+                name="changed",
+            ).data(changed_members)
+            connection.execute(
+                update(member)
+                .where(member.c.id == member_changes.c.id)
+                .values(
+                    slug=member_changes.c.slug,
+                    sitting=member_changes.c.sitting,
+                    listed_at=member_changes.c.listed_at,
+                )
+            )
+
         snapshot_upsert = upsert(party_snapshot).values(
             [
                 {
@@ -385,7 +501,9 @@ def load_members(engine: Engine, client: SourceClient) -> int:
         )
         connection.execute(
             snapshot_upsert.on_conflict_do_update(
-                index_elements=["member_id", "date"], set_={"party_id": snapshot_upsert.excluded.party_id}
+                index_elements=["member_id", "date"],
+                set_={"party_id": snapshot_upsert.excluded.party_id},
+                where=party_snapshot.c.party_id != snapshot_upsert.excluded.party_id,
             )
         )
         _record_source(connection, MEMBERS, members.url, members.fetched_at)
@@ -1018,6 +1136,28 @@ def load_live_video(engine: Engine, client: SourceClient) -> int:
     return 1
 
 
+_BILL_DIFF_COLUMNS = (
+    "slug",
+    "house",
+    "number",
+    "year",
+    "title",
+    "kind",
+    "category",
+    "ministry",
+    "ministry_id",
+    "in_charge",
+    "in_charge_person_id",
+    "introduced_date",
+    "passed_lok_sabha_date",
+    "passed_rajya_sabha_date",
+    "assented_date",
+    "act_number",
+    "act_year",
+    "status",
+)
+
+
 def load_bills(engine: Engine, client: SourceClient) -> int:
     """Replace the Bills with those sansad.in's Bills list gives now, and return how many
     were loaded: every Bill introduced in the 18th Lok Sabha, and every Bill introduced in
@@ -1121,17 +1261,73 @@ def load_bills(engine: Engine, client: SourceClient) -> int:
     unmatched_ministries.report()
 
     with engine.begin() as connection:
-        connection.execute(delete(bill))
-        if rows:
-            returned = connection.execute(
-                insert(bill).returning(bill.c.slug, bill.c.id, sort_by_parameter_order=True), rows
-            ).all()
-            ids = {slug: id_ for slug, id_ in returned}
-            documents = [
-                {"bill_id": ids[b.slug], "kind": kind, "url": url} for b in merged.bills for kind, url in b.record.documents
-            ]
-            if documents:
-                connection.execute(insert(bill_document), documents)
+        existing_bills = {
+            (row.house, row.number, row.year): row
+            for row in connection.execute(select(bill.c.id, *(bill.c[c] for c in _BILL_DIFF_COLUMNS)))
+        }
+        existing_docs: dict[int, set[tuple[str, str]]] = {}
+        for bill_id, kind, url in connection.execute(
+            select(bill_document.c.bill_id, bill_document.c.kind, bill_document.c.url)
+        ):
+            existing_docs.setdefault(bill_id, set()).add((kind, url))
+
+        seen_keys: set[tuple[str, str, int]] = set()
+        new_bills: list[tuple[dict[str, Any], list[tuple[str, str]]]] = []
+        changed_bills: list[dict[str, Any]] = []
+        docs_to_delete: list[tuple[int, str]] = []
+        docs_to_upsert: list[dict[str, Any]] = []
+        for row, merged_bill in zip(rows, merged.bills, strict=True):
+            record = merged_bill.record
+            key = (record.house.value, record.number, record.year)
+            seen_keys.add(key)
+            existing_bill = existing_bills.get(key)
+            if existing_bill is None:
+                new_bills.append((row, [(str(kind), url) for kind, url in merged_bill.record.documents]))
+                continue
+            old_docs = existing_docs.get(existing_bill.id, set())
+            new_docs = {(str(kind), url) for kind, url in merged_bill.record.documents}
+            docs_changed = new_docs != old_docs
+            content_changed = any(row[c] != existing_bill._mapping[c] for c in _BILL_DIFF_COLUMNS)
+            if content_changed or docs_changed:
+                changed_bills.append({"b_id": existing_bill.id, **{f"b_{c}": v for c, v in row.items()}})
+            if docs_changed:
+                old_by_kind = dict(old_docs)
+                new_by_kind = dict(new_docs)
+                docs_to_delete.extend((existing_bill.id, kind) for kind in old_by_kind.keys() - new_by_kind.keys())
+                docs_to_upsert.extend(
+                    {"bill_id": existing_bill.id, "kind": kind, "url": url}
+                    for kind, url in new_by_kind.items()
+                    if old_by_kind.get(kind) != url
+                )
+
+        removed_ids = [existing_bill.id for key, existing_bill in existing_bills.items() if key not in seen_keys]
+        if removed_ids:
+            connection.execute(delete(bill).where(bill.c.id.in_(removed_ids)))
+        if new_bills:
+            inserted_ids = connection.execute(
+                insert(bill).returning(bill.c.id, sort_by_parameter_order=True), [row for row, _ in new_bills]
+            ).scalars()
+            for bill_id, (_, docs) in zip(inserted_ids, new_bills, strict=True):
+                docs_to_upsert.extend({"bill_id": bill_id, "kind": kind, "url": url} for kind, url in docs)
+        if changed_bills:
+            update_columns = (*_BILL_DIFF_COLUMNS, "fetched_at")
+            connection.execute(
+                update(bill)
+                .where(bill.c.id == bindparam("b_id"))
+                .values(**{c: bindparam(f"b_{c}") for c in update_columns}),
+                changed_bills,
+            )
+        if docs_to_delete:
+            connection.execute(
+                delete(bill_document).where(tuple_(bill_document.c.bill_id, bill_document.c.kind).in_(docs_to_delete))
+            )
+        if docs_to_upsert:
+            doc_upsert = upsert(bill_document).values(docs_to_upsert)
+            connection.execute(
+                doc_upsert.on_conflict_do_update(
+                    index_elements=["bill_id", "kind"], set_={"url": doc_upsert.excluded.url}
+                )
+            )
         _record_source(connection, BILLS, in_lok_sabha.url, min(fetched_at.values()))
     if failures:
         raise ExceptionGroup(f"{len(failures)} Bill texts could not be fetched", failures)

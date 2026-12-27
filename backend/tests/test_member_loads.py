@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from doge.api import create_app
 from doge.loader import load_members, load_photos
@@ -212,3 +212,74 @@ def test_a_photo_that_cannot_be_fetched_is_reported_and_the_others_still_load(en
     assert site.get(DHARMAPURI, FETCHED)["photo"] is not None
     assert site.get(RAJAHMUNDRY, FETCHED)["photo"] is None
     assert TestClient(create_app(engine, FETCHED)).get("/people/4022/photo").status_code == 404
+
+
+def test_loading_members_again_updates_only_changed_rows_and_handles_additions_and_renames(engine: Engine) -> None:
+    site = loaded(engine)
+    with engine.connect() as connection:
+        before_ids: dict[int, int] = {
+            mpsno: id_ for mpsno, id_ in connection.execute(text("SELECT mpsno, id FROM member")).all()
+        }
+        before_xmin: dict[str, dict[int, str]] = {
+            table: {id_: xmin for id_, xmin in connection.execute(text(f"SELECT id, xmin::text FROM {table}")).all()}
+            for table in ("party", "person", "constituency")
+        }
+
+    # Unchanged next-day load: party, person and constituency rows are untouched (same xmin).
+    load_members(engine, site.client(at("2026-12-19 06:00")))
+    with engine.connect() as connection:
+        for table in ("party", "person", "constituency"):
+            after_xmin: dict[int, str] = {
+                id_: xmin for id_, xmin in connection.execute(text(f"SELECT id, xmin::text FROM {table}")).all()
+            }
+            assert after_xmin == before_xmin[table], f"{table} rows were rewritten on an unchanged load"
+        assert {
+            mpsno: id_ for mpsno, id_ in connection.execute(text("SELECT mpsno, id FROM member")).all()
+        } == before_ids
+
+    # Party short_name rename, Person field change, Member removal, and a newly elected Member.
+    members = saved(MEMBERS)
+    vacant = saved(VACANT)
+    filled = vacant.body.pop(0)
+    entry(members, 4022).update(partySname="TDP-NEW", mpFirstLastName="D. Purandeswari (Renamed)")
+    old_party = entry(members, 4022)["partyFname"]
+    for row in members.body["membersDtoList"]:
+        if row["partyFname"] == old_party:
+            row["partySname"] = "TDP-NEW"
+    without(members, 5814)
+    newcomer = dict(members.body["membersDtoList"][0])
+    newcomer.update(
+        mpsno=999999,
+        mpFirstLastName="Test Newcomer",
+        constName=filled["constituency"],
+        stateName=filled["state"],
+        partyFname=old_party,
+        partySname="TDP-NEW",
+        status="Sitting",
+        lsExpr="18",
+        lastLoksabha=18,
+        imageUrl=None,
+    )
+    members.body["membersDtoList"].append(newcomer)
+    members.body["metaDatasDto"]["totalElements"] = len(members.body["membersDtoList"])
+
+    site.transport.saved = [members, vacant]
+    next_day = at("2026-12-20 06:00")
+    # 539 sitting initially (4 vacant); 1 leaves (5814) and 1 newcomer fills a vacant seat -> still 539.
+    assert load_members(engine, site.client(next_day)) == 539
+
+    assert site.get(RAJAHMUNDRY, next_day)["party"]["short_name"] == "TDP-NEW"
+    assert site.get(RAJAHMUNDRY, next_day)["name"] == "D. Purandeswari (Renamed)"
+    assert site.get(DHARMAPURI, next_day)["sitting"] is False
+    assert site.get(DHARMAPURI, next_day)["source"]["fetched_at"] == "2026-12-19T06:00:00+05:30"
+    with engine.connect() as connection:
+        row = connection.execute(text("SELECT sitting FROM member WHERE mpsno = 999999")).one()
+        assert row.sitting is True
+        snap = connection.execute(
+            text(
+                "SELECT p.short_name FROM party_snapshot ps "
+                "JOIN member m ON m.id = ps.member_id JOIN party p ON p.id = ps.party_id "
+                "WHERE m.mpsno = 999999 AND ps.date = '2026-12-20'"
+            )
+        ).scalar_one()
+        assert snap == "TDP-NEW"

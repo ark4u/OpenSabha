@@ -548,3 +548,75 @@ def test_a_status_that_lags_behind_the_bills_dates_is_moved_on_and_any_other_sta
     given: set[BillStatus], bill: BillRecord, status: BillStatus | None, doubt: str | None
 ) -> None:
     assert settle_status(given, bill) == (status, doubt)
+
+
+def test_loading_bills_again_skips_unchanged_rows_and_updates_changed_bills_and_documents(engine: Engine) -> None:
+    lists = [r for r in saved_bills() if "/getFile/" not in r.url]
+    site = Site(engine, *saved_bills())
+    load_bills(engine, site.client(READ))
+    with engine.connect() as connection:
+        before_bills: dict[str, tuple[int, str]] = {
+            slug: (id_, xmin) for slug, id_, xmin in connection.execute(text("SELECT slug, id, xmin::text FROM bill"))
+        }
+        before_docs: dict[tuple[int, str], str] = {
+            (bill_id, kind): xmin
+            for bill_id, kind, xmin in connection.execute(text("SELECT bill_id, kind, xmin::text FROM bill_document"))
+        }
+
+    # Unchanged load: no bill or bill_document row is rewritten, while record_source moves on.
+    load_bills(engine, Site(engine, *lists).client(at("2026-12-19 06:00")))
+    with engine.connect() as connection:
+        assert {
+            slug: (id_, xmin) for slug, id_, xmin in connection.execute(text("SELECT slug, id, xmin::text FROM bill"))
+        } == before_bills
+        assert {
+            (bill_id, kind): xmin
+            for bill_id, kind, xmin in connection.execute(text("SELECT bill_id, kind, xmin::text FROM bill_document"))
+        } == before_docs
+        source_at = connection.execute(
+            text("SELECT fetched_at FROM record_source WHERE record_type = 'bill'")
+        ).scalar_one()
+        assert source_at.astimezone(IST).isoformat() == "2026-12-19T06:00:00+05:30"
+
+    # Update one Bill's stage/status, change another's documents, and remove a third.
+    changed = saved(BILLS_LS)
+    records = changed.body["records"]
+    unique_records = [
+        r
+        for r in records
+        if sum(
+            1
+            for other in records
+            if (other["billNumber"], other["billYear"]) == (r["billNumber"], r["billYear"])
+        )
+        == 1
+    ]
+    first = next(r for r in unique_records if r.get("billPassedInLSDate") is None)
+    first_slug = f"ls-{str(first['billNumber']).lower()}-{first['billYear']}"
+    first["status"] = "Passed"
+    first["billPassedInLSDate"] = "20/12/2026"
+
+    doc_target = next(r for r in unique_records if r is not first and r.get("errataFile") is None)
+    doc_slug = f"ls-{str(doc_target['billNumber']).lower()}-{doc_target['billYear']}"
+    new_errata = "https://sansad.in/getFile/BillsTexts/LSBillTexts/Errata/example-new.pdf?source=legislation"
+    doc_target["errataFile"] = new_errata
+
+    removed = next(r for r in unique_records if r not in (first, doc_target))
+    removed_slug = f"ls-{str(removed['billNumber']).lower()}-{removed['billYear']}"
+    records.remove(removed)
+    changed.body["_metadata"]["totalElements"] = len(records)
+
+    later = Site(engine, changed, *(r for r in lists if r.url != changed.url))
+    assert load_bills(engine, later.client(at("2026-12-20 06:00"))) == 284
+
+    updated = site.get(f"/bills/{first_slug}", at("2026-12-20 06:00"))
+    assert any(s["stage"] == "passed" and s["house"] == "LS" and s["date"] == "2026-12-20" for s in updated["stages"])
+    doc_bill = site.get(f"/bills/{doc_slug}", at("2026-12-20 06:00"))
+    assert {"kind": "errata", "url": new_errata} in doc_bill["documents"]
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT id FROM bill WHERE slug = :s"), {"s": removed_slug}).first() is None
+        after_bills: dict[str, tuple[int, str]] = {
+            slug: (id_, xmin) for slug, id_, xmin in connection.execute(text("SELECT slug, id, xmin::text FROM bill"))
+        }
+        untouched = {s for s in before_bills if s not in {first_slug, doc_slug, removed_slug}}
+        assert {s: after_bills[s] for s in untouched} == {s: before_bills[s] for s in untouched}
