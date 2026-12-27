@@ -568,21 +568,31 @@ main {
   font-weight: 600;
 }
 
-/* A Bill's facts: its status, category, Ministry and who is in charge of it. */
+/* A Bill's facts (its status, category, Ministry and who is in charge of it) and a
+   Question's (who asked it, its Ministry, when it was answered, its type and the official
+   question and answer). */
 .facts {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 6px 12px;
-  margin: 14px 0 0;
+  margin: 18px 0 0;
   font-size: 15px;
 }
 
 .facts dt {
+  margin: 14px 0 2px;
   color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .facts dd {
   margin: 0;
+}
+
+.facts .note {
+  display: block;
+  margin: 4px 0 0;
 }
 
 /* The source of a fact sits just under it, not apart at the page's foot. */
@@ -643,29 +653,6 @@ main {
 
 .tenures .lead.vacant {
   font-weight: 600;
-}
-
-/* A Question's facts: who asked it, its Ministry, when it was answered, its type and the
-   official question and answer, each label above its value. */
-.facts {
-  margin: 18px 0 0;
-  font-size: 15px;
-}
-
-.facts dt {
-  margin: 14px 0 2px;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.facts dd {
-  margin: 0;
-}
-
-.facts .note {
-  display: block;
-  margin: 4px 0 0;
 }
 
 /* A Question's askers, or its official copies: one to a line, unmarked. */

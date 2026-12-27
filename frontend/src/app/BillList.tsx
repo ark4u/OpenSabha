@@ -35,7 +35,7 @@ function Rows({ bills, detail }: { bills: BillBrief[]; detail?: (bill: BillBrief
     <ul className="rows bills">
       {bills.map((bill) => (
         <li key={bill.slug}>
-          <Link href={`/bills/${bill.slug}`}>
+          <Link href={`/bills/${bill.slug}`} prefetch={false}>
             <span className="row-title">{bill.title}</span>
             <span className="row-sub">
               {billNumber(bill)} · {m.bill.kinds[bill.kind]}

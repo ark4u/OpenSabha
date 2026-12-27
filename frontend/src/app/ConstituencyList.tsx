@@ -19,29 +19,29 @@ export function ConstituencyList({ constituencies, lead }: Props) {
         if (!c.member) {
           return (
             <li key={key}>
-              <Link className="lead" href={page}>
+              <Link className="lead" href={page} prefetch={false}>
                 {lead === "member" ? `${c.name}, ${c.state}` : c.name}
               </Link>
               <small className="vacant">{m.constituency.vacant}</small>
             </li>
           );
         }
-        const name = <Link href={`/members/${c.member.slug}`}>{c.member.name}</Link>;
+        const name = (
+          <Link href={`/members/${c.member.slug}`} prefetch={false}>
+            {c.member.name}
+          </Link>
+        );
+        const constituency = (
+          <Link href={page} prefetch={false}>
+            {c.name}
+          </Link>
+        );
         const mpFor = (
-          <Formatted
-            message={m.constituency.mpFor}
-            values={{ constituency: <Link href={page}>{c.name}</Link>, state: c.state }}
-          />
+          <Formatted message={m.constituency.mpFor} values={{ constituency, state: c.state }} />
         );
         return (
           <li key={key}>
-            <span className="lead">
-              {lead === "member" ? (
-                name
-              ) : (
-                <Link href={page}>{c.name}</Link>
-              )}
-            </span>
+            <span className="lead">{lead === "member" ? name : constituency}</span>
             <small>
               <Formatted
                 message={m.constituency.withParty}

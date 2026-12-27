@@ -15,17 +15,22 @@ import { SourceNote } from "../../SourceNote";
 
 const m = getMessages();
 
+/** The Ministry with the Session chosen: the title and the page ask alike, so the read API is asked once. */
+async function ministryAsked(props: PageProps<"/ministries/[ministry]">) {
+  const { session } = await props.searchParams;
+  return findMinistry(
+    (await props.params).ministry,
+    typeof session === "string" && /^\d+$/.test(session) ? session : undefined,
+  );
+}
+
 export async function generateMetadata(props: PageProps<"/ministries/[ministry]">): Promise<Metadata> {
-  const ministry = await findMinistry((await props.params).ministry);
+  const ministry = await ministryAsked(props);
   return { title: ministry ? ministry.name : m.notFound.title };
 }
 
 export default async function MinistryPage(props: PageProps<"/ministries/[ministry]">) {
-  const { session } = await props.searchParams;
-  const ministry = await findMinistry(
-    (await props.params).ministry,
-    typeof session === "string" && /^\d+$/.test(session) ? session : undefined,
-  );
+  const ministry = await ministryAsked(props);
   if (!ministry) notFound();
   const questions = ministry.questions;
   const count = (n: number) => pluralCount(m.questions.count, n);
@@ -41,7 +46,7 @@ export default async function MinistryPage(props: PageProps<"/ministries/[minist
         <ul className="list">
           {ministry.ministers.map((minister) => (
             <li key={minister.person.slug}>
-              <Link className="lead" href={`/people/${minister.person.slug}`}>
+              <Link className="lead" href={`/people/${minister.person.slug}`} prefetch={false}>
                 {minister.person.name}
               </Link>
               {officeTitle({ kind: "minister", level: minister.level })}
@@ -76,7 +81,9 @@ export default async function MinistryPage(props: PageProps<"/ministries/[minist
                     {session === questions.session ? (
                       <strong aria-current="page">{label}</strong>
                     ) : (
-                      <Link href={`/ministries/${ministry.slug}?session=${session}`}>{label}</Link>
+                      <Link href={`/ministries/${ministry.slug}?session=${session}`} prefetch={false}>
+                        {label}
+                      </Link>
                     )}
                   </li>
                 );

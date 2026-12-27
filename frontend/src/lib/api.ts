@@ -1,5 +1,6 @@
 // The read API (FastAPI) is the only thing that reads the database; pages ask it on the server.
 import { connection } from "next/server";
+import { cache } from "react";
 
 export type Source = { credit: string; url: string; fetched_at: string };
 
@@ -340,18 +341,60 @@ export function apiUrl(): string {
   return process.env.API_URL ?? "http://localhost:8000";
 }
 
-/** The API's answer for a path, or null when it has no such record (404) or the path is malformed (422). */
-async function find<T>(path: string): Promise<T | null> {
+// How long one rendering waits for an answer, a second try included. When it fails, Next.js
+// renders the error page by asking again, so a citizen may wait twice this long.
+export const API_TIMEOUT_MS = 10_000;
+const RETRY_AFTER_MS = 100;
+const passingStatuses = new Set([502, 503, 504]);
+const droppedConnection = new Set(["UND_ERR_SOCKET", "ECONNRESET"]);
+
+function wasDropped(error: unknown): boolean {
+  const cause = error instanceof Error ? (error.cause as { code?: unknown } | undefined) : undefined;
+  return typeof cause?.code === "string" && droppedConnection.has(cause.code);
+}
+
+/** One try: the status, and the body when it is an answer. The body is always read to its
+    end, which leaves the connection open for the next request. */
+async function ask(path: string, signal: AbortSignal): Promise<{ status: number; body: unknown }> {
+  const response = await fetch(`${apiUrl()}${path}`, { signal });
+  if (!response.ok) {
+    await response.arrayBuffer();
+    return { status: response.status, body: null };
+  }
+  return { status: response.status, body: await response.json() };
+}
+
+/** Asks again, once, when the connection was dropped or the API was briefly unavailable. */
+async function askTwice(path: string): Promise<{ status: number; body: unknown }> {
+  const signal = AbortSignal.timeout(API_TIMEOUT_MS);
+  try {
+    const answer = await ask(path, signal);
+    if (!passingStatuses.has(answer.status)) return answer;
+  } catch (error) {
+    if (!wasDropped(error)) throw error;
+  }
+  await new Promise((resolve) => setTimeout(resolve, RETRY_AFTER_MS));
+  return ask(path, signal);
+}
+
+/** The API's answer for a path, or null when it has no such record (404) or the path is malformed (422).
+    Cached for the one request being rendered, by the path, so that a page and its title ask
+    once: Next.js does not share a fetch that has a signal. */
+const findOnce = cache(async (path: string): Promise<unknown> => {
   // Render at request time: the answer depends on today's date and the latest load.
   await connection();
-  const response = await fetch(`${apiUrl()}${path}`);
-  if (response.status === 404 || response.status === 422) {
+  const { status, body } = await askTwice(path);
+  if (status === 404 || status === 422) {
     return null;
   }
-  if (!response.ok) {
-    throw new Error(`The read API answered ${response.status} for ${path}`);
+  if (status < 200 || status > 299) {
+    throw new Error(`The read API answered ${status} for ${path}`);
   }
-  return (await response.json()) as T;
+  return body;
+});
+
+function find<T>(path: string): Promise<T | null> {
+  return findOnce(path) as Promise<T | null>;
 }
 
 async function get<T>(path: string): Promise<T> {
