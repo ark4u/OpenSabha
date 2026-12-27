@@ -2,8 +2,8 @@
 pages (ADR 0003).
 
 The endpoints are public but undocumented, so the client asks gently (one request
-at a time, a pause between them), saves every response to the raw archive before
-reading it, and fails loudly with ShapeChanged when an answer is not shaped as
+at a time, started at least 2 seconds apart), saves every response to the raw archive
+before reading it, and fails loudly with ShapeChanged when an answer is not shaped as
 expected. Its transport is injectable: tests and browser tests replay saved
 responses instead of asking sansad.in.
 
@@ -28,21 +28,37 @@ from datetime import date, datetime
 from datetime import time as clock_time
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
-from functools import partial
+from functools import lru_cache, partial
+from importlib import import_module
 from io import BytesIO
 from itertools import count
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote, urlencode
-
-import httpx2
-from pypdf import PdfReader
 
 from doge import LOK_SABHA
 from doge.clock import Clock
 
+if TYPE_CHECKING:
+    import httpx2
+
 SANSAD = "https://sansad.in"
 USER_AGENT = "DOGE/0.1 (+https://github.com/ark4u/DOGE; non-commercial civic record of the Lok Sabha)"
+
+
+class _LoadedOnUse:
+    """A module imported when something is first read from it. The API and most loader
+    runs import this file without asking sansad.in anything, so they skip the import."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attribute: str) -> Any:
+        return getattr(import_module(self._name), attribute)
+
+
+if not TYPE_CHECKING:
+    httpx2 = _LoadedOnUse("httpx2")
 
 
 @dataclass(frozen=True)
@@ -638,13 +654,15 @@ class SourceClient:
         clock: Clock,
         min_interval_seconds: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.transport = transport
         self.archive = archive
         self.clock = clock
         self.min_interval_seconds = min_interval_seconds
         self.sleep = sleep
-        self._asked = False
+        self.monotonic = monotonic
+        self._last_request_at: float | None = None
 
     def session_dates(self) -> Fetched[list[SessionDates]]:
         """Every Lok Sabha's Sessions and their Sitting days (13th Lok Sabha onwards)."""
@@ -864,7 +882,15 @@ class SourceClient:
         """Asks for one URL and archives the answer, cut down by `cut` if given."""
         self._pace()
         fetched_at = self.clock.now()
-        response = self.transport.get(url)
+        started = self.monotonic()
+        try:
+            response = self.transport.get(url)
+        finally:
+            answered = self.monotonic()
+            # An answer this slow may hide a transport's own retry, or a struggling server:
+            # the next request then waits the whole interval from the answer.
+            slow = answered - started >= self.min_interval_seconds
+            self._last_request_at = answered if slow else started
         if cut is not None:
             response = Response(response.url, response.status, cut(response.body))
         self.archive.save(response, fetched_at)
@@ -873,9 +899,13 @@ class SourceClient:
         return Fetched(url, fetched_at, response.body)
 
     def _pace(self) -> None:
-        if self._asked and self.min_interval_seconds > 0:
-            self.sleep(self.min_interval_seconds)
-        self._asked = True
+        """Waits until `min_interval_seconds` after the last request, counting the time
+        its answer and the work since have already taken."""
+        if self._last_request_at is None:
+            return
+        wait = self.min_interval_seconds - (self.monotonic() - self._last_request_at)
+        if wait > 0:
+            self.sleep(wait)
 
 
 _UNSET = object()
@@ -897,6 +927,8 @@ def _cut_down_bill_text(body: bytes) -> bytes:
     one is, stays as it is; one that is not a PDF is archived with no body."""
     if not body.startswith(b"%PDF-"):
         return body if isinstance(_json_or_none(body), dict) else b""
+    from pypdf import PdfReader  # slow to import, and only this function needs it
+
     try:
         text = PdfReader(BytesIO(body)).pages[-1].extract_text()
     except Exception:  # pypdf can fail on a damaged file in many ways; it has no text to read
@@ -1160,6 +1192,12 @@ def _parse_question_page(url: str, data: Any) -> tuple[list[AskedQuestion], int]
             raise ShapeChanged(url, f"expected one listOfQuestions with its totalRecordSize: {_brief(data)}")
 
 
+@lru_cache(maxsize=1024)
+def _answer_date(text: str) -> date:
+    """dd.mm.yyyy as a date. Tens of thousands of Questions share a hundred or so dates."""
+    return datetime.strptime(text, "%d.%m.%Y").date()
+
+
 def _parse_question(url: str, entry: Any) -> AskedQuestion:
     match entry:
         case {
@@ -1183,10 +1221,11 @@ def _parse_question(url: str, entry: Any) -> AskedQuestion:
     if not session.strip().isdigit():
         raise ShapeChanged(url, f"{who}'s sessionNo is not a number: {session!r}")
     try:
-        answer_date = datetime.strptime(answered.strip(), "%d.%m.%Y").date()
+        answer_date = _answer_date(answered.strip())
     except ValueError as e:
         raise ShapeChanged(url, f"{who}'s answer date is not dd.mm.yyyy: {answered!r}") from e
-    if not all(isinstance(name, str) and _tidy(name) for name in askers):
+    names = [_tidy(name) if isinstance(name, str) else "" for name in askers]
+    if not all(names):
         raise ShapeChanged(url, f"{who} names an asker that is not text")
     links = []
     for field in ("questionsFilePath", "questionsFilePathHindi"):
@@ -1194,17 +1233,18 @@ def _parse_question(url: str, entry: Any) -> AskedQuestion:
         if link is not None and not (isinstance(link, str) and link.startswith(SANSAD + "/")):
             raise ShapeChanged(url, f"{who}'s {field} is not a sansad.in address")
         links.append(link or None)
-    if not _tidy(subject) or not _tidy(ministry):
+    subject, ministry = _tidy(subject), _tidy(ministry)
+    if not subject or not ministry:
         raise ShapeChanged(url, f"{who} has no subject or Ministry")
     return AskedQuestion(
         session=int(session),
         type=QuestionType(kind),
         number=number,
         answer_date=answer_date,
-        subject=_tidy(subject),
-        ministry=_tidy(ministry),
+        subject=subject,
+        ministry=ministry,
         # A Question sometimes prints an asker's name twice; it is one asker, named once.
-        askers=tuple(dict.fromkeys(_tidy(name) for name in askers)),
+        askers=tuple(dict.fromkeys(names)),
         pdf_url=links[0],
         pdf_url_hindi=links[1],
     )

@@ -40,12 +40,12 @@ The questions step runs in the daily refresh only. It decides for itself what a 
 
 | Run | What it reads | Cost (19 Dec 2026) |
 |---|---|---|
-| The first ever | Every Member's whole list of Questions | 545 requests, 2 seconds apart: 41 min, 54 MB archived |
-| On a day of the Session underway (today in one of its Sitting periods) | Each Member's list of that Session only (`sessionNumber`), replacing only that Session's Questions | 545 requests, about 27 min (estimated: 12 timed requests of Session 8 lists took 1.0 s on average, plus 2 s between requests); at most about 7 MB for a Session the size of Session 8 |
+| The first ever | Every Member's whole list of Questions | 545 requests: 41 min, 54 MB archived (timed when the loader waited 2 seconds after every answer; it now does so only after answers that take 2 seconds or more) |
+| On a day of the Session underway (today in one of its Sitting periods) | Each Member's list of that Session only (`sessionNumber`), replacing only that Session's Questions | 545 requests, about 18 min (estimated: requests start 2 seconds apart, and 12 timed requests of Session 8 lists took 1.0 s on average, within that); at most about 7 MB for a Session the size of Session 8 |
 | The first after a Session's last Sitting period ends | Every whole list again, once, to take in answers published after its last Sitting | As the first run |
 | Any other day | Nothing | No requests |
 
-So the Questions are read daily during a Session, plus once after it ends (decided on #8), and in a Session the daily refresh runs about half an hour longer. With the refresh at 05:30, a day's answers appear the next morning at the earliest; how soon sansad.in publishes them is unverified. With no calendar loaded, every run reads the whole lists.
+So the Questions are read daily during a Session, plus once after it ends (decided on #8), and in a Session the daily refresh runs about 20 minutes longer. With the refresh at 05:30, a day's answers appear the next morning at the earliest; how soon sansad.in publishes them is unverified. With no calendar loaded, every run reads the whole lists.
 
 ## To revisit
 
