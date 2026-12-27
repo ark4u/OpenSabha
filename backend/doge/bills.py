@@ -72,7 +72,7 @@ def merge(records: Iterable[BillRecord]) -> Merged:
         if any(replace(r, status=first.status) != first for r in group[1:]):
             doubts.append(f"{describe(first)} is listed {len(group)} times with different facts; it is left out")
             continue
-        status, doubt = settle_status({r.status for r in group}, first)
+        status, doubt = settle_status({r.status for r in group if r.status is not None}, first)
         if doubt:
             doubts.append(f"{describe(first)}: {doubt}")
         bills.append(Bill(first, status))
@@ -95,6 +95,10 @@ def settle_status(given: set[BillStatus], record: BillRecord) -> tuple[BillStatu
         reached, why = BillStatus.ASSENTED, "it has an assent date"
     elif record.passed_lok_sabha and record.passed_rajya_sabha:
         reached, why = BillStatus.PASSED, "both Houses passed it"
+    if not given:
+        if reached:
+            return reached, f"it has no status, but {why}; it is shown as {reached.value}"
+        return None, None
     if reached and given <= set(_PROGRESS) and max(map(_PROGRESS.index, given)) <= _PROGRESS.index(reached):
         if reached in given:
             return reached, None
