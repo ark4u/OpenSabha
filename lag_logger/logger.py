@@ -25,7 +25,7 @@ from urllib.parse import urlencode
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
 
 SANSAD = "https://sansad.in"
-USER_AGENT = "DOGE-lag-logger/1.0 (+https://github.com/ark4u/DOGE; measures Lok Sabha publishing delays)"
+USER_AGENT = "OpenSabha-lag-logger/1.0 (+https://github.com/ark4u/OpenSabha; measures Lok Sabha publishing delays)"
 
 
 @dataclass(frozen=True)

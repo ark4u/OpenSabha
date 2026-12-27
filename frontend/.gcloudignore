@@ -1,0 +1,8 @@
+.git
+.gitignore
+e2e/
+playwright-report/
+test-results/
+playwright.config.ts
+.env
+.env.*

@@ -5,7 +5,7 @@
 import { usePathname } from "next/navigation";
 import { format } from "@/lib/messages";
 
-const NEW_ISSUE = "https://github.com/ark4u/DOGE/issues/new";
+const NEW_ISSUE = "https://github.com/ark4u/OpenSabha/issues/new";
 
 type Props = { siteUrl: string; label: string; issueTitle: string; issueBody: string };
 
