@@ -527,7 +527,7 @@ class BillRecord:
     assented: date | None
     act_number: str | None
     act_year: int | None
-    status: BillStatus
+    status: BillStatus | None
     documents: tuple[tuple[BillDocument, str], ...]
 
 
@@ -1437,7 +1437,7 @@ def _parse_bill(url: str, entry: Any) -> BillRecord:
             "billYear": int(year),
             "billIntroducedInHouse": str(house),
             "billIntroducedDate": str(introduced),
-            "status": str(status),
+            "status": str() | None as status,
         }:
             pass
         case _:
@@ -1448,7 +1448,8 @@ def _parse_bill(url: str, entry: Any) -> BillRecord:
         raise ShapeChanged(url, f"{who} has no number or no title")
     if house not in _HOUSES or kind not in _BILL_KINDS:
         raise ShapeChanged(url, f"{who} has an unknown House or type: {house!r}, {kind!r}")
-    if (known := _BILL_STATUSES.get(re.sub(r"[^a-z]", "", status.lower()))) is None:
+    known: BillStatus | None = None
+    if status is not None and (known := _BILL_STATUSES.get(re.sub(r"[^a-z]", "", status.lower()))) is None:
         raise ShapeChanged(url, f"{who} has an unknown status: {status!r}")
     act_year = entry.get("actYear")
     if act_year is not None and not isinstance(act_year, int):

@@ -7,16 +7,17 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Any
 
 import pytest
 from sqlalchemy import Engine, text
 
-from doge.bills import Match, Names, settle_status
+from doge.bills import Match, Names, merge, settle_status
 from doge.clock import IST
 from doge.loader import load_bills, load_sessions
-from doge.sansad import BillKind, BillRecord, BillStatus, FetchFailed, House, SavedResponse, ShapeChanged
+from doge.sansad import BillKind, BillRecord, BillStatus, FetchFailed, House, SavedResponse, ShapeChanged, _parse_bill
 from tests.conftest import (
     BILLS_LS,
     FETCHED,
@@ -499,7 +500,7 @@ def test_only_the_back_cover_of_a_bills_text_is_archived(engine: Engine) -> None
         client.bill_text("https://example.com/bill.pdf")
 
 
-def made_up_bill(passed: bool = False, assented: bool = False) -> BillRecord:
+def made_up_bill(passed: bool = False, assented: bool = False, status: BillStatus | None = BillStatus.PENDING) -> BillRecord:
     """A Bill no one introduced, passed by both Houses or assented to as asked."""
     return BillRecord(
         house=House.LOK_SABHA,
@@ -516,7 +517,7 @@ def made_up_bill(passed: bool = False, assented: bool = False) -> BillRecord:
         assented=date(2025, 4, 1) if assented else None,
         act_number=None,
         act_year=None,
-        status=BillStatus.PENDING,
+        status=status,
         documents=(),
     )
 
@@ -531,6 +532,9 @@ P, A = BillStatus.PASSED, BillStatus.ASSENTED
         ({P}, made_up_bill(assented=True), A, "its status is given as passed, but it has an assent date; it is shown as assented"),
         ({BillStatus.PENDING}, made_up_bill(passed=True), P, "its status is given as pending, but both Houses passed it; it is shown as passed"),
         ({P, A}, made_up_bill(assented=True), A, None),
+        # No status given: stays None unless the Bill's dates show it moved on.
+        (set(), made_up_bill(), None, None),
+        (set(), made_up_bill(assented=True), A, "it has no status, but it has an assent date; it is shown as assented"),
         # A status further on than its dates can show stands as given.
         ({BillStatus.REPEALED}, made_up_bill(assented=True), BillStatus.REPEALED, None),
         ({BillStatus.WITHDRAWN}, made_up_bill(passed=True), BillStatus.WITHDRAWN, None),
@@ -548,3 +552,32 @@ def test_a_status_that_lags_behind_the_bills_dates_is_moved_on_and_any_other_sta
     given: set[BillStatus], bill: BillRecord, status: BillStatus | None, doubt: str | None
 ) -> None:
     assert settle_status(given, bill) == (status, doubt)
+
+
+def test_a_bill_entry_with_null_status_parses_and_merges_with_a_known_status() -> None:
+    entry = {
+        "billNumber": "999",
+        "billName": "The Example Private Member Bill, 2026",
+        "billType": "Private Member",
+        "billYear": 2026,
+        "billIntroducedInHouse": "Lok Sabha",
+        "billIntroducedDate": "2026-12-24 00:00:00.0",
+        "status": None,
+    }
+    parsed = _parse_bill(LS_BILLS_PAGE, entry)
+    assert parsed.status is None
+
+    alone = merge([parsed])
+    assert [(b.status, b.record.number) for b in alone.bills] == [(None, "999")]
+    assert alone.doubts == []
+
+    with_known = merge([parsed, replace(parsed, status=BillStatus.PENDING)])
+    assert [b.status for b in with_known.bills] == [BillStatus.PENDING]
+    assert with_known.doubts == []
+
+    known_first = merge([replace(parsed, status=BillStatus.PENDING), parsed])
+    assert [b.status for b in known_first.bills] == [BillStatus.PENDING]
+    assert known_first.doubts == []
+
+    with pytest.raises(ShapeChanged, match="unknown status"):
+        _parse_bill(LS_BILLS_PAGE, entry | {"status": ""})
