@@ -11,6 +11,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Computed,
     Date,
     DateTime,
     Engine,
@@ -412,6 +413,13 @@ photo = Table(
     Column("media_type", Text, nullable=False),
     Column("content", LargeBinary, nullable=False),
     Column("fetched_at", DateTime(timezone=True), nullable=False),
+    # Stored SHA-256 prefix so 304 checks skip reading and hashing the image blob.
+    Column(
+        "etag",
+        Text,
+        Computed("substring(encode(sha256(content), 'hex') from 1 for 32)", persisted=True),
+        nullable=False,
+    ),
 )
 
 
