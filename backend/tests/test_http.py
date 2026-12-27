@@ -13,7 +13,7 @@ from sqlalchemy import Engine, update
 
 from doge.api import create_app
 from doge.db import photo
-from doge.loader import load_bills, load_members, load_photos
+from doge.loader import load_bills, load_members, load_photos, optimize_photo
 from tests.conftest import FETCHED, MEMBERS, PHOTO, VACANT, Site, empty_database, only, saved, saved_bills
 
 PHOTO_PATH = "/people/5814/photo"
@@ -95,22 +95,29 @@ def test_a_photo_is_kept_for_a_day_and_not_sent_again_unchanged(client: TestClie
     assert two_headers.status_code == 304
 
 
+def _stored_photo() -> bytes:
+    raw = saved(PHOTO).content
+    assert raw is not None
+    content, _ = optimize_photo(raw, "image/jpeg")
+    return content
+
+
 def test_a_photo_is_sent_when_the_client_has_another_or_the_header_is_malformed(client: TestClient) -> None:
     etag = client.get(PHOTO_PATH).headers["etag"]
+    expected = _stored_photo()
     for named in ('"other"', '"*"', "", ",", '"', etag.strip('"'), f'"x{etag[1:]}', etag[:-1]):
         response = client.get(PHOTO_PATH, headers={"If-None-Match": named})
         assert response.status_code == 200, named
-        assert response.content == saved(PHOTO).content
+        assert response.content == expected
 
 
 def test_a_replaced_photo_has_another_etag(client: TestClient, loaded_engine: Engine) -> None:
     etag = client.get(PHOTO_PATH).headers["etag"]
-    content = saved(PHOTO).content
-    assert content is not None
+    content = _stored_photo()
     try:
         with loaded_engine.begin() as connection:
             # The same length, so only the bytes tell them apart.
-            connection.execute(update(photo).values(content=content[:-1] + b"\x00"))
+            connection.execute(update(photo).values(content=content[:-1] + bytes([content[-1] ^ 1])))
         response = client.get(PHOTO_PATH, headers={"If-None-Match": etag})
     finally:
         with loaded_engine.begin() as connection:

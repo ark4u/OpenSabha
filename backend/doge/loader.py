@@ -1525,6 +1525,54 @@ def _check_askers(
 # Our copy of a photo is fetched again once it is this old, in case sansad.in has
 # replaced the photo at the same address.
 PHOTO_REFRESH = timedelta(days=30)
+# Official photos are shown at 76×94 (globals.css); 2× retina is 152×188.
+PHOTO_WIDTH = 152
+PHOTO_HEIGHT = 188
+PHOTO_QUALITY = 82
+# Guard against decompression bombs before decoding pixels (1268×1264 is 1.6 MP).
+PHOTO_MAX_PIXELS = 25_000_000
+
+
+def optimize_photo(content: bytes, media_type: str) -> tuple[bytes, str]:
+    """Resize an official photo to at most 152×188 (2× retina for 76×94) and encode as WebP.
+
+    Applies EXIF orientation, biases crops toward the top for portraits, preserves alpha on
+    transparent images, and guards against decompression bombs. Returns the original
+    (content, media_type) if Pillow cannot decode the input, if the image exceeds
+    PHOTO_MAX_PIXELS, or if the encoded WebP is not strictly smaller.
+    """
+    from io import BytesIO
+
+    from PIL import Image, ImageOps  # slow to import, and only load_photos needs it
+
+    try:
+        with Image.open(BytesIO(content)) as opened:
+            if opened.width <= 0 or opened.height <= 0 or opened.width * opened.height > PHOTO_MAX_PIXELS:
+                return content, media_type
+            has_alpha = opened.mode in ("RGBA", "LA", "PA") or (
+                opened.mode == "P" and "transparency" in opened.info
+            )
+            image = ImageOps.exif_transpose(opened).convert("RGBA" if has_alpha else "RGB")
+    except (Image.DecompressionBombError, OSError, ValueError):
+        return content, media_type
+
+    if image.width >= PHOTO_WIDTH and image.height >= PHOTO_HEIGHT:
+        if (image.width, image.height) != (PHOTO_WIDTH, PHOTO_HEIGHT):
+            image = ImageOps.fit(
+                image,
+                (PHOTO_WIDTH, PHOTO_HEIGHT),
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.25),
+            )
+    elif image.width > PHOTO_WIDTH or image.height > PHOTO_HEIGHT:
+        image.thumbnail((PHOTO_WIDTH, PHOTO_HEIGHT), Image.Resampling.LANCZOS)
+
+    out = BytesIO()
+    image.save(out, format="WEBP", quality=PHOTO_QUALITY, method=6)
+    optimized = out.getvalue()
+    if len(optimized) >= len(content):
+        return content, media_type
+    return optimized, "image/webp"
 
 
 def load_photos(engine: Engine, client: SourceClient) -> int:
@@ -1557,11 +1605,12 @@ def load_photos(engine: Engine, client: SourceClient) -> int:
         except SourceError as e:
             failures.append(e)
             continue
+        content, media_type = optimize_photo(fetched.value.content, fetched.value.media_type)
         with engine.begin() as connection:
             copy = {
                 "url": url,
-                "media_type": fetched.value.media_type,
-                "content": fetched.value.content,
+                "media_type": media_type,
+                "content": content,
                 "fetched_at": fetched.fetched_at,
             }
             connection.execute(upsert(photo).values(copy).on_conflict_do_update(index_elements=["url"], set_=copy))

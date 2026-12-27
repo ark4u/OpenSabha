@@ -15,7 +15,7 @@ from sqlalchemy import Engine, func, select
 from doge.api import create_app
 from doge.clock import FixedClock
 from doge.db import office
-from doge.loader import load_members, load_offices, load_photos
+from doge.loader import load_members, load_offices, load_photos, optimize_photo
 from doge.offices import OfficeKind
 from doge.record import held_offices, measure_over
 from doge.sansad import SavedResponse, ShapeChanged
@@ -265,9 +265,13 @@ def test_a_rajya_sabha_minister_gets_a_person_page_with_no_record(engine: Engine
         "bills_in_charge": [],
         "bills_sources": [],
     }
+    raw_rs = saved(RS_PHOTO).content
+    assert raw_rs is not None
+    expected_content, expected_type = optimize_photo(raw_rs, "image/jpeg")
     photo = TestClient(create_app(engine, FETCHED)).get("/people/rs-2288/photo")
     assert photo.status_code == 200
-    assert photo.content == saved(RS_PHOTO).content
+    assert photo.headers["content-type"] == expected_type
+    assert photo.content == expected_content
     # She has a Person page, and no Member page: the numbers of the two Houses are apart.
     site.get("/people/2288", FETCHED, status=404)
     assert site.get("/ministries/finance", FETCHED)["ministers"][0]["person"] == {
