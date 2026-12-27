@@ -1,6 +1,10 @@
 # The read API, and the loader run in the same image: `python -m doge.loader`.
 FROM python:3.14-slim
 
+# The base image has no bytecode for the standard library, and the doge user cannot write it at run time.
+# site-packages holds only pip, which the app never runs.
+RUN python -m compileall -q -x /site-packages/ /usr/local/lib/python3.*
+
 COPY --from=ghcr.io/astral-sh/uv:0.13 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PYTHONUNBUFFERED=1
 
