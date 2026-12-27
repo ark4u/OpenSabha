@@ -34,6 +34,27 @@ The past-papers step, in the daily refresh, reads each older Sitting whose paper
 
 A paper found on the first read of its day, after the day, is *found late*: it may have been out for days or years, so its first-seen time is not shown. That is every back-filled paper, and the papers of the look-back week on the very first run.
 
+## What each attendance run reads
+
+The attendance step, in the daily refresh, reads a Sitting's attendance list if any of these holds:
+
+- no entry of it is stored: a new Sitting, or a list not yet published;
+- the Sitting is within the past 14 days (`ATTENDANCE_LOOK_BACK`);
+- its list was last read 7 or more days ago (`ATTENDANCE_RECHECK`), by date in IST;
+- a Member with no entries at all was first loaded on or after the day it was last read, so it may name them and have left them out.
+
+It works out the other Sittings from their stored entries, and writes only the Sittings whose entries changed. So a correction to an older register is taken in within a week, as long as the refresh runs daily. Lists last read on the same day fall due together:
+
+- Every seventh day, a run reads all the lists the first run read (157 on 18 Dec 2026, some 5 minutes at 2 seconds apart).
+- Later Sittings fall due a week after they pass out of the 14 days, so they spread over the week.
+- On other days a run reads the Sittings of the past 14 days: at most 11 by the 18th Lok Sabha's Sittings so far, and none long after a Session.
+
+To read every list at once, whenever it was last read:
+
+```sh
+python -m doge.loader --all-attendance attendance
+```
+
 ## What each questions run reads
 
 The questions step runs in the daily refresh only. It decides for itself what a run reads, by the calendar the sessions step loaded earlier in the same refresh, so the scheduler needs no calendar of its own:
