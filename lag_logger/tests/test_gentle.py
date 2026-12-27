@@ -63,7 +63,7 @@ def local_server() -> Iterator[str]:
 
 
 def test_the_real_transport_names_the_project_and_reports_a_refusal_or_a_cut_off_answer(local_server: str) -> None:
-    transport = HttpTransport(timeout_seconds=5)
+    transport = HttpTransport(timeout_seconds=5, retry_waits=())
 
     assert transport.get(f"{local_server}/api") == b"[]"
     with pytest.raises(FetchError, match="HTTP 403"):

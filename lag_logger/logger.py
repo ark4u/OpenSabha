@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import http.client
+import io
 import json
+import ssl
+import string
 import sys
 import time
-import urllib.error
-import urllib.request
+import zlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
 
@@ -59,24 +62,155 @@ class Transport(Protocol):
     def get(self, url: str) -> bytes: ...
 
 
-class HttpTransport:
-    """The real transport: one GET at a time, naming the project in its User-Agent."""
+class TransientError(FetchError):
+    """A failure that asking again may cure."""
 
-    def __init__(self, timeout_seconds: float = 30) -> None:
+    def __init__(self, message: str, retry_after: float = 0) -> None:
+        super().__init__(message)
+        # Seconds the server asked us to stay away; infinite if it named a date instead.
+        self.retry_after = retry_after
+
+
+TRANSIENT_STATUSES = {429, 502, 503, 504}
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+MAX_REDIRECTS = 5
+
+# How a server's hang-up shows on a connection it had left open.
+HUNG_UP = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, ssl.SSLEOFError, ssl.SSLZeroReturnError)
+TRANSIENT_ERRORS = (*HUNG_UP, TimeoutError, http.client.IncompleteRead)
+
+# Seconds to wait before asking a second and a third time.
+RETRY_WAITS = (2.0, 4.0)
+# Together these keep a run in which every request times out inside the workflow's 10 minutes.
+RETRIES_PER_TRANSPORT = 4
+MAX_RETRY_AFTER = 10.0
+
+# The largest answer accepted, on the wire and decompressed; a full Questions page is about 0.25 MB.
+MAX_BODY_BYTES = 64 * 1024 * 1024
+
+
+class HttpTransport:
+    """The real transport: one GET at a time, naming the project in its User-Agent.
+
+    It keeps one connection open per origin, accepts gzip, and asks again a
+    few times when a failure looks passing. It connects directly, without
+    reading proxy settings from the environment.
+    """
+
+    def __init__(
+        self,
+        timeout_seconds: float = 30,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        retry_waits: Sequence[float] = RETRY_WAITS,
+        max_body_bytes: int = MAX_BODY_BYTES,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
+        self.sleep = sleep
+        self.retry_waits = retry_waits
+        self.max_body_bytes = max_body_bytes
+        self._retries_left = RETRIES_PER_TRANSPORT
+        self._connections: dict[tuple[str, str], http.client.HTTPConnection] = {}
+
+    def close(self) -> None:
+        for connection in self._connections.values():
+            connection.close()
 
     def get(self, url: str) -> bytes:
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                body: bytes = response.read()
+        waits = iter(self.retry_waits)
+        while True:
+            try:
+                return self._follow(url)
+            except TransientError as e:
+                wait = next(waits, None)
+                if wait is None or not self._retries_left or e.retry_after > MAX_RETRY_AFTER:
+                    raise
+                wait = max(wait, e.retry_after)
+            self._retries_left -= 1
+            self.sleep(wait)
+
+    def _follow(self, url: str) -> bytes:
+        """The body at `url`, or wherever it redirects to."""
+        for _ in range(MAX_REDIRECTS + 1):
+            try:
+                response, body = self._exchange(url)
+            except TRANSIENT_ERRORS as e:
+                raise TransientError(f"no answer ({type(e).__name__}: {e})") from e
+            except (OSError, http.client.HTTPException, ValueError) as e:  # ValueError: a malformed redirect
+                raise FetchError(f"no answer ({type(e).__name__}: {e})") from e
+            if 200 <= response.status < 300:
                 return body
-        except urllib.error.HTTPError as e:
-            raise FetchError(f"HTTP {e.code}") from e
-        except urllib.error.URLError as e:
-            raise FetchError(f"no answer ({e.reason})") from e
-        except (OSError, http.client.HTTPException) as e:  # timeouts, dropped or cut-off connections
-            raise FetchError(f"no answer ({type(e).__name__}: {e})") from e
+            location = response.getheader("Location")
+            if response.status in REDIRECT_STATUSES and location:
+                url = urljoin(url, quote(location, safe=string.punctuation, encoding="iso-8859-1"))
+                continue
+            if response.status in TRANSIENT_STATUSES:
+                raise TransientError(f"HTTP {response.status}", retry_after(response))
+            raise FetchError(f"HTTP {response.status}")
+        raise FetchError("too many redirects")
+
+    def _exchange(self, url: str) -> tuple[http.client.HTTPResponse, bytes]:
+        """One request and its response; the connection stays open only after a fully read success."""
+        parts = urlsplit(url)
+        connection = self._connection(parts.scheme, parts.netloc)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        try:
+            response = self._send(connection, target)
+            if 200 <= response.status < 300:
+                return response, self._read(response)
+            connection.close()
+            return response, b""
+        except BaseException:
+            connection.close()
+            raise
+
+    def _connection(self, scheme: str, netloc: str) -> http.client.HTTPConnection:
+        origin = (scheme, netloc)
+        if origin not in self._connections:
+            if scheme not in ("http", "https"):
+                raise FetchError(f"not an HTTP address: {scheme}://{netloc}")
+            kind = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            self._connections[origin] = kind(netloc, timeout=self.timeout_seconds)
+        return self._connections[origin]
+
+    def _send(self, connection: http.client.HTTPConnection, target: str) -> http.client.HTTPResponse:
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip"}
+        reused = connection.sock is not None
+        try:
+            connection.request("GET", target, headers=headers)
+            return connection.getresponse()
+        except HUNG_UP:
+            if not reused:
+                raise
+        # The server closed the idle connection: no fault of this request, so ask on a new one at once.
+        connection.close()
+        connection.request("GET", target, headers=headers)
+        return connection.getresponse()
+
+    def _read(self, response: http.client.HTTPResponse) -> bytes:
+        raw = self._read_bounded(response.read, "answer")
+        if response.length:  # read(amount) does not itself notice a body cut short
+            raise http.client.IncompleteRead(raw, response.length)
+        if response.getheader("Content-Encoding", "").strip().lower() not in ("gzip", "x-gzip"):
+            return raw
+        try:
+            return self._read_bounded(gzip.GzipFile(fileobj=io.BytesIO(raw)).read, "decompressed answer")
+        except (EOFError, OSError, zlib.error) as e:
+            raise FetchError(f"unreadable gzip answer ({type(e).__name__}: {e})") from e
+
+    def _read_bounded(self, read: Callable[[int], bytes], what: str) -> bytes:
+        """Read to the end in small steps, so an oversized body or a gzip bomb is never held whole."""
+        body = bytearray()
+        while chunk := read(64 * 1024):
+            body += chunk
+            if len(body) > self.max_body_bytes:
+                raise FetchError(f"{what} larger than {self.max_body_bytes} bytes")
+        return bytes(body)
+
+
+def retry_after(response: http.client.HTTPResponse) -> float:
+    value = response.getheader("Retry-After", "0").strip()
+    return float(value) if value.isdecimal() else float("inf")
 
 
 @dataclass(frozen=True)
@@ -484,7 +618,7 @@ def main(
     args = parser.parse_args(argv)
 
     result = run_once(
-        transport or HttpTransport(),
+        transport or HttpTransport(sleep=sleep),
         clock or (lambda: datetime.now(IST)),
         args.data_dir,
         sleep=sleep,
