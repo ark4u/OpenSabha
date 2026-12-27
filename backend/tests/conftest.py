@@ -22,7 +22,7 @@ from doge.api import create_app
 from doge.archive import RawArchive
 from doge.clock import IST, FixedClock
 from doge.db import record_source
-from doge.loader import load_attendance, load_members, load_offices, load_sessions
+from doge.loader import load_attendance, load_members, load_offices, load_questions, load_sessions
 from doge.migrate import upgrade
 from doge.sansad import ReplayTransport, SavedResponse, SourceClient
 
@@ -39,6 +39,8 @@ POSITIONS = "positions-held-2026-12-18.json"
 OFFICE_PAGES = ("speaker-2026-12-18.json", "deputy-speaker-2026-12-18.json", "leader-of-opposition-2026-12-18.json")
 # Every Sitting's attendance list, one answer per line, in date order.
 ATTENDANCE = "attendance-2026-12-18.json"
+# Every Member's list of Questions, one answer per line, by Member number; gzipped.
+QUESTIONS = "questions-2026-12-19.json.gz"
 # What the address of each of those lists, and of no other answer, contains.
 ATTENDANCE_LIST = "dateOfAttendance="
 # Calendars of papers and lists of uncorrected debates for the days the Today tests watch.
@@ -102,6 +104,11 @@ def saved_sessions() -> list[SavedResponse]:
 def saved_attendance() -> list[SavedResponse]:
     """Fresh copies of every Sitting's saved attendance list."""
     return SavedResponse.from_file(FIXTURES / ATTENDANCE)
+
+
+def saved_questions() -> list[SavedResponse]:
+    """Fresh copies of every Member's saved list of Questions."""
+    return SavedResponse.from_file(FIXTURES / QUESTIONS)
 
 
 def saved_papers() -> list[SavedResponse]:
@@ -246,10 +253,11 @@ def names(found: dict[str, Any]) -> list[str]:
     return [c["member"]["name"] for c in found["results"]]
 
 
-def recorded(engine: Engine, *edited: SavedResponse) -> Site:
+def recorded(engine: Engine, *edited: SavedResponse, questions: bool = False) -> Site:
     """Every saved answer loaded at FETCHED, step by step as the loader runs them: the
     calendar and debate dates, the Member lists, the Offices and every Sitting's
-    attendance list. Edited copies of saved answers go in front, so they answer instead."""
+    attendance list, and with `questions` every Member's list of Questions. Edited
+    copies of saved answers go in front, so they answer instead."""
     site = Site(
         engine,
         *edited,
@@ -258,6 +266,7 @@ def recorded(engine: Engine, *edited: SavedResponse) -> Site:
         saved(VACANT),
         *saved_offices(),
         *saved_attendance(),
+        *(saved_questions() if questions else []),
     )
 
     def load_the_rest() -> None:
@@ -269,4 +278,6 @@ def recorded(engine: Engine, *edited: SavedResponse) -> Site:
     else:
         load_the_rest()
     load_attendance(engine, site.client(FETCHED))
+    if questions:
+        load_questions(engine, site.client(FETCHED))
     return site
