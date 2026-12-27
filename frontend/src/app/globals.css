@@ -687,3 +687,25 @@ main {
   font-size: 15px;
   font-weight: 600;
 }
+
+/* Skip layout and paint for off-screen rows in long lists; `auto` remembers each row's
+   measured height once rendered, and the fallback estimates match typical row heights.
+   The clip margin keeps keyboard focus outlines around links from clipping. */
+.list li,
+.rows li {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 42px;
+  overflow-clip-margin: 4px;
+}
+
+.list.questions li {
+  contain-intrinsic-block-size: auto 68px;
+}
+
+.rows li {
+  contain-intrinsic-block-size: auto 88px;
+}
+
+.rows.bills li {
+  contain-intrinsic-block-size: auto 118px;
+}
