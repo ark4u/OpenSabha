@@ -55,7 +55,7 @@ export default async function FindPage(props: PageProps<"/members">) {
       <ul className="list states">
         {states.states.map((state) => (
           <li key={state.slug}>
-            <Link href={`/states/${state.slug}`}>{state.name}</Link>
+            <Link href={`/states/${state.slug}`} prefetch={false}>{state.name}</Link>
             <small>{constituencyCount(state.constituencies, state.vacant)}</small>
           </li>
         ))}

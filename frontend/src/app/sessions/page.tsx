@@ -27,7 +27,7 @@ export default async function SessionsPage() {
           <ul className="rows">
             {sessions.map((session) => (
               <li key={session.session}>
-                <Link href={`/sessions/${session.session}`}>
+                <Link href={`/sessions/${session.session}`} prefetch={false}>
                   <span className="row-title">{format(m.session.name, { session: session.session })}</span>
                   <span className="row-sub">
                     {list(session.sitting_periods.map((p) => formatRange(p.first_date, p.last_date)))}

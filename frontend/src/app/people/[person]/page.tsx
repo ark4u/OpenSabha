@@ -52,7 +52,7 @@ export default async function PersonPage(props: PageProps<"/people/[person]">) {
             <ul className="list">
               {person.memberships.map((membership) => (
                 <li key={membership.slug}>
-                  <Link className="lead" href={`/members/${membership.slug}`}>
+                  <Link className="lead" href={`/members/${membership.slug}`} prefetch={false}>
                     {format(m.person.lokSabha, { lokSabha: ordinal(membership.lok_sabha) })}
                   </Link>
                   <small>
