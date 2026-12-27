@@ -893,12 +893,7 @@ def _parse_attendance(url: str, data: Any) -> list[AttendanceEntry]:
             raise ShapeChanged(
                 url, f"Member {mpsno} has an attendance code the register's legend does not give: {raw_code.strip()!r}"
             )
-        cleaned_name = (
-            _tidy(name)
-            if "  " in name or "\t" in name or "\n" in name or "\r" in name or name != name.strip()
-            else name
-        )
-        entry = AttendanceEntry(mpsno, cleaned_name, code)
+        entry = AttendanceEntry(mpsno, _tidy(name), code)
         existing = entries.setdefault(mpsno, entry)
         if existing is not entry and existing != entry:
             raise ShapeChanged(url, f"Member {mpsno} is listed twice with different codes")
