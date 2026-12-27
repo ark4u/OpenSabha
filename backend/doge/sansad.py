@@ -19,12 +19,14 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import random
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from datetime import time as clock_time
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from functools import partial
 from io import BytesIO
@@ -54,18 +56,99 @@ class Transport(Protocol):
     def get(self, url: str) -> Response: ...
 
 
-class HttpTransport:
-    """The real transport, naming the project in its User-Agent."""
+# Passing trouble on sansad.in's side or on the way to it: worth asking again. Any other
+# status, a 403 or a 404 among them, is sansad.in's answer and is never asked for twice.
+RETRIED_STATUSES = frozenset({429, 502, 503, 504})
+RETRIED_ERRORS = (
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.ReadError,
+    httpx2.ReadTimeout,
+    httpx2.RemoteProtocolError,
+)
+# The wait before the first retry, doubled for the next: never shorter than the pause
+# SourceClient leaves between requests, so a retry asks no faster than the loader does.
+RETRY_WAIT_SECONDS = 2.0
+RETRY_AFTER_CAP_SECONDS = 30.0
 
-    def __init__(self, timeout_seconds: float = 30) -> None:
-        self.http = httpx2.Client(timeout=timeout_seconds, headers={"User-Agent": USER_AGENT})
+
+class HttpTransport:
+    """The real transport, naming the project in its User-Agent.
+
+    It asks again, at most `max_retries` times, after passing trouble (RETRIED_STATUSES
+    and RETRIED_ERRORS); only the last answer is returned, and so archived.
+
+    `timeout_seconds` bounds each wait on the network, `deadline_seconds` a whole get()
+    with its retries. The deadline is checked as each piece of a body arrives, so a body
+    that stalls can overrun it by one `timeout_seconds`, and headers that drip in are not
+    held to it. A body over `max_bytes` is given up on before it is held whole."""
+
+    def __init__(
+        self,
+        timeout_seconds: float = 30,
+        deadline_seconds: float = 60,
+        max_bytes: int = 50 * 1024 * 1024,
+        max_retries: int = 2,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.timeout_seconds = timeout_seconds
+        self.deadline_seconds = deadline_seconds
+        self.max_bytes = max_bytes
+        self.max_retries = max_retries
+        self.sleep = sleep
+        self.http = httpx2.Client(
+            headers={"User-Agent": USER_AGENT},
+            # Longer than the default 5 s, which reading a PDF between two requests can outlast.
+            limits=httpx2.Limits(keepalive_expiry=30.0),
+        )
 
     def get(self, url: str) -> Response:
-        try:
-            answer = self.http.get(url)
-        except httpx2.HTTPError as e:
-            raise FetchFailed(url, f"no answer ({type(e).__name__}: {e})") from e
-        return Response(url, answer.status_code, answer.content)
+        deadline = time.monotonic() + self.deadline_seconds
+        retries = 0
+        while True:
+            try:
+                answer, retry_after = self._ask(url, deadline)
+            except httpx2.HTTPError as e:
+                if not isinstance(e, RETRIED_ERRORS) or not self._wait_to_retry(retries, deadline):
+                    raise FetchFailed(url, f"no answer ({type(e).__name__}: {e})") from e
+            else:
+                if answer.status not in RETRIED_STATUSES or not self._wait_to_retry(retries, deadline, retry_after):
+                    return answer
+            retries += 1
+
+    def _ask(self, url: str, deadline: float) -> tuple[Response, float]:
+        """One request's answer, and the seconds its Retry-After asks to wait."""
+        timeout = min(self.timeout_seconds, max(deadline - time.monotonic(), 0.1))
+        with self.http.stream("GET", url, timeout=timeout) as answer:
+            length = answer.headers.get("Content-Length", "")
+            if length.isdecimal() and int(length) > self.max_bytes:
+                raise FetchFailed(url, f"the answer is over {self.max_bytes} bytes")
+            body = bytearray()
+            for piece in answer.iter_bytes():
+                if len(body) + len(piece) > self.max_bytes:
+                    raise FetchFailed(url, f"the answer is over {self.max_bytes} bytes")
+                if time.monotonic() > deadline:
+                    raise FetchFailed(url, f"the answer was not complete after {self.deadline_seconds:g} s")
+                body += piece
+            return Response(url, answer.status_code, bytes(body)), _retry_after(answer.headers.get("Retry-After", ""))
+
+    def _wait_to_retry(self, retries: int, deadline: float, retry_after: float = 0) -> bool:
+        """Waits before asking again; False, at once, when no retry or no time is left."""
+        backoff = RETRY_WAIT_SECONDS * 2**retries + random.uniform(0, 1)
+        wait = max(backoff, min(retry_after, RETRY_AFTER_CAP_SECONDS))
+        if retries >= self.max_retries or time.monotonic() + wait >= deadline:
+            return False
+        self.sleep(wait)
+        return True
+
+
+def _retry_after(value: str) -> float:
+    """The seconds a Retry-After header asks to wait, given as a number or as a date; 0
+    when it is missing or unreadable."""
+    try:
+        return int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, OverflowError):
+        return 0
 
 
 @dataclass(frozen=True)
