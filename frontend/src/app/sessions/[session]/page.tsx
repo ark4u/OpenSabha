@@ -38,7 +38,7 @@ export default async function SessionPage({ params }: PageProps<"/sessions/[sess
               <ul className="days">
                 {period.sittings.map((date) => (
                   <li key={date}>
-                    <Link href={`/sittings/${date}`}>{formatShortDay(date)}</Link>
+                    <Link href={`/sittings/${date}`} prefetch={false}>{formatShortDay(date)}</Link>
                   </li>
                 ))}
                 {period.scheduled.map((date) => (

@@ -15,7 +15,7 @@ function MinistryLinks({ ministries }: { ministries: MinistryBrief[] }) {
     if (part.type === "literal") return <Fragment key={i}>{part.value}</Fragment>;
     const ministry = ministries[next++];
     return (
-      <Link key={i} href={`/ministries/${ministry.slug}`}>
+      <Link key={i} href={`/ministries/${ministry.slug}`} prefetch={false}>
         {ministry.name}
       </Link>
     );

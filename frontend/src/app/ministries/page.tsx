@@ -30,7 +30,7 @@ export default async function MinistriesPage() {
           <ul className="rows">
             {ministries.map((ministry) => (
               <li key={ministry.slug}>
-                <Link href={`/ministries/${ministry.slug}`}>
+                <Link href={`/ministries/${ministry.slug}`} prefetch={false}>
                   <span className="row-title">{ministry.name}</span>
                   <span className="row-sub">{ministersLabel(ministry.ministers)}</span>
                 </Link>
