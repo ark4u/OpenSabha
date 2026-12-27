@@ -70,6 +70,7 @@ from doge.db import (
     photo,
     question,
     question_asker,
+    questions_date_source,
     questions_session_sources,
     questions_source,
     record_source,
@@ -92,6 +93,7 @@ from doge.offices import (
 )
 from doge.record import QUESTIONS_NOT_WHILE, HeldOffice, held_offices, not_required_while
 from doge.sansad import (
+    TITLES,
     AskedQuestion,
     AttendanceCode,
     AttendanceEntry,
@@ -117,7 +119,7 @@ from doge.sansad import (
     Transport,
     profile_url,
 )
-from doge.slugs import slugify
+from doge.slugs import ascii_fold, slugify
 from doge.today import Calendar, classify, read_calendar
 
 # Named, not __name__, so `python -m doge.loader` logs as doge.loader too.
@@ -1213,62 +1215,98 @@ def _minister_in_charge(merged_bill: Bill, back_covers: Mapping[str, str | None]
     return named
 
 
-def load_questions(engine: Engine, client: SourceClient) -> int:
-    """Replace the 18th Lok Sabha's Questions with those answered so far, each with every
-    Member who asked it, and return how many were loaded.
+def _question_name_key(name: str) -> tuple[str, ...]:
+    """A name's normalized word set without titles, punctuation, or word order."""
+    return tuple(sorted(w for w in re.findall(r"[a-z0-9]+", ascii_fold(name)) if w not in TITLES))
 
-    sansad.in names a Question's askers only as text, so askers are matched by their
-    official number instead: each Member's own list of Questions is read, by the number
-    the members step loaded, and a Question's askers are the Members whose lists include
-    it. A joint Question is in the list of each of its askers. Run the members step first,
-    the offices step to link each Question to its Ministry, and the sessions and
-    attendance steps to check Questions against the Sittings and the Members' times.
 
-    The first run reads every Member's whole list. Later runs read only the Session
-    underway, the one whose Questions are being answered, and replace only its Questions;
-    the first run after a Session ends reads every whole list once more, to take in
-    answers published after its last Sitting. Between Sessions, once that is done, there
-    is nothing to read. So the step is run daily (docs/loader-schedule.md): in a Session a
-    run is about 545 small requests, and the whole lists are read once per Session.
+def _question_name_index(named: Iterable[tuple[int, str]]) -> dict[tuple[str, ...], list[int]]:
+    """Maps normalized Member name keys to unique LS Member numbers (`mpsno`)."""
+    seen: dict[int, str] = {}
+    for mpsno, name in named:
+        seen.setdefault(mpsno, name)
+    index: dict[tuple[str, ...], list[int]] = {}
+    for mpsno, name in seen.items():
+        if key := _question_name_key(name):
+            index.setdefault(key, []).append(mpsno)
+    return index
 
-    Where the lists disagree with each other, with the names a Question prints, with the
-    Sittings or with the Offices, the disagreement is reported and the lists are loaded as
-    they are. Every list is read and checked before anything is written, so one that
-    cannot be trusted fails loudly and leaves the Questions already loaded untouched.
+
+def _resolve_question_askers(
+    questions: Iterable[AskedQuestion], name_index: Mapping[tuple[str, ...], list[int]]
+) -> tuple[dict[tuple[int, QuestionType, int], set[int]] | None, str | None]:
+    """Resolve each Question's printed asker names to exact, unique `mpsno` values.
+
+    Returns `(None, reason)` if any Question has an empty `member` list, an unresolved
+    name, or an ambiguous name matching more than one Member — never guesses.
     """
-    with engine.connect() as connection:
-        members = connection.execute(
-            select(member.c.id, member.c.mpsno).where(member.c.lok_sabha == LOK_SABHA)
-        ).all()
-        ministries = {
-            ministry_key(row.name): row.id for row in connection.execute(select(ministry.c.id, ministry.c.name))
-        }
-        reading = _lists_to_read(connection, today_in_india(client.clock))
-        sittings = dict(
-            connection.execute(select(sitting.c.date, sitting.c.session).where(sitting.c.lok_sabha == LOK_SABHA)).all()
-        )
-        times = {
-            row.member_id: (row.first, row.last)
-            for row in connection.execute(
-                select(
-                    attendance.c.member_id,
-                    func.min(attendance.c.date).label("first"),
-                    func.max(attendance.c.date).label("last"),
-                ).group_by(attendance.c.member_id)
+    resolved: dict[tuple[int, QuestionType, int], set[int]] = {}
+    for q in questions:
+        if not q.askers:
+            return None, (
+                f"{q.type} Question {q.number} of Session {q.session} on {q.answer_date} lists no askers (member=[])"
             )
-        }
-        offices = held_offices(connection)
-    if not members:
-        log.warning("No Members are loaded, so no Questions are: run the members step first")
-        return 0
-    if reading is None:
-        return 0
-    session = reading.session
-    memberships: dict[int, list[int]] = {}
-    for row in members:
-        memberships.setdefault(row.mpsno, []).append(row.id)
-    lists = {mpsno: client.questions_asked_by(mpsno, session) for mpsno in sorted(memberships)}
+        matched: set[int] = set()
+        for name in q.askers:
+            key = _question_name_key(name)
+            hits = name_index.get(key, []) if key else []
+            if not hits:
+                return None, (
+                    f"{q.type} Question {q.number} of Session {q.session} on {q.answer_date} "
+                    f"names unresolved asker {name!r}"
+                )
+            if len(hits) > 1:
+                return None, (
+                    f"{q.type} Question {q.number} of Session {q.session} on {q.answer_date} "
+                    f"names ambiguous asker {name!r} (matches LS {', '.join(map(str, sorted(hits)))})"
+                )
+            matched.add(hits[0])
+        resolved[q.key] = matched
+    return resolved, None
 
+
+def _question_days_by_session(connection: Connection, session: int | None, today: date) -> dict[int, list[date]]:
+    """Every weekday or scheduled/held Sitting day in `sitting_period` up to `today`,
+    grouped by Session. Weekdays inside a Sitting period are included because sansad.in
+    occasionally dates answers to a weekday omitted from both the calendar and debates
+    (13 Mar 2025, 19 and 20 Mar 2026)."""
+    periods_query = select(
+        sitting_period.c.session, sitting_period.c.first_date, sitting_period.c.last_date
+    ).where(sitting_period.c.lok_sabha == LOK_SABHA, sitting_period.c.first_date <= today)
+    if session is not None:
+        periods_query = periods_query.where(sitting_period.c.session == session)
+    periods = connection.execute(periods_query).all()
+    if not periods:
+        return {}
+    sessions = {row.session for row in periods}
+    known: dict[int, set[date]] = {}
+    for table in (sitting_day, sitting):
+        for known_row in connection.execute(
+            select(table.c.session, table.c.date).where(
+                table.c.lok_sabha == LOK_SABHA, table.c.session.in_(sessions), table.c.date <= today
+            )
+        ):
+            known.setdefault(known_row.session, set()).add(known_row.date)
+    by_session: dict[int, set[date]] = {}
+    for row in periods:
+        end = min(row.last_date, today)
+        days = by_session.setdefault(row.session, set())
+        known_in_session = known.get(row.session, set())
+        day = row.first_date
+        while day <= end:
+            if day.weekday() < 5 or day in known_in_session:
+                days.add(day)
+            day += timedelta(days=1)
+    return {sess: sorted(days) for sess, days in sorted(by_session.items())}
+
+
+def _aggregate_member_lists(
+    lists: Mapping[int, Fetched[list[AskedQuestion]]],
+) -> tuple[
+    dict[tuple[int, QuestionType, int], AskedQuestion],
+    dict[tuple[int, QuestionType, int], set[int]],
+    dict[tuple[int, QuestionType, int], datetime],
+]:
     found: dict[tuple[int, QuestionType, int], AskedQuestion] = {}
     askers: dict[tuple[int, QuestionType, int], set[int]] = {}
     fetched_at: dict[tuple[int, QuestionType, int], datetime] = {}
@@ -1288,7 +1326,19 @@ def load_questions(engine: Engine, client: SourceClient) -> int:
                 )  # fmt: skip
             askers.setdefault(q.key, set()).add(mpsno)
             fetched_at[q.key] = min(fetched_at.get(q.key, fetched.fetched_at), fetched.fetched_at)
+    return found, askers, fetched_at
 
+
+def _fetch_questions_per_member(
+    client: SourceClient, memberships: Mapping[int, list[int]], session: int | None
+) -> tuple[
+    dict[tuple[int, QuestionType, int], AskedQuestion],
+    dict[tuple[int, QuestionType, int], set[int]],
+    dict[tuple[int, QuestionType, int], datetime],
+    list[dict[str, Any]],
+]:
+    lists = {mpsno: client.questions_asked_by(mpsno, session) for mpsno in sorted(memberships)}
+    found, askers, fetched_at = _aggregate_member_lists(lists)
     for mpsno, held in sorted(memberships.items()):
         if len(held) > 1 and lists[mpsno].value:
             log.warning(
@@ -1296,6 +1346,137 @@ def load_questions(engine: Engine, client: SourceClient) -> int:
                 "a Question is for; they are left out of their Questions' askers",
                 mpsno, len(held), LOK_SABHA,
             )  # fmt: skip
+    sources = [
+        {"record_type": questions_source(mpsno, session), "url": fetched.url, "fetched_at": fetched.fetched_at}
+        for mpsno, fetched in lists.items()
+    ]
+    return found, askers, fetched_at, sources
+
+
+def load_questions(engine: Engine, client: SourceClient, *, per_member: bool = False) -> int:
+    """Replace the 18th Lok Sabha's Questions with those answered so far, each with every
+    Member who asked it, and return how many were loaded.
+
+    By default each Sitting period date is read once with `answerdate` (no `memberCode`),
+    and printed asker names are matched against the loaded 18th Lok Sabha Members by
+    normalized word set (exact, unique matches only — never guessed). If any Question in
+    a Session has an empty `member` list or an unresolved or ambiguous name, the loader
+    logs a warning and falls back to per-Member `memberCode` fetching for that Session so
+    no askers are lost or misattributed. Pass `per_member=True` (or CLI
+    `--per-member-questions`) to force full per-Member fetching.
+
+    Run the members step first, the offices step to link each Question to its Ministry,
+    and the sessions and attendance steps to check Questions against the Sittings and the
+    Members' times.
+
+    The first run reads every Session up to today. Later runs read only the Session
+    underway, the one whose Questions are being answered, and replace only its Questions;
+    the first run after a Session ends reads every Session once more, to take in answers
+    published after its last Sitting. Between Sessions, once that is done, there is
+    nothing to read.
+
+    Every answer is read and checked before anything is written, so one that cannot be
+    trusted fails loudly and leaves the Questions already loaded untouched.
+    """
+    today = today_in_india(client.clock)
+    with engine.connect() as connection:
+        members = connection.execute(
+            select(member.c.id, member.c.mpsno, person.c.name)
+            .join(person, person.c.mpsno == member.c.mpsno)
+            .where(member.c.lok_sabha == LOK_SABHA)
+        ).all()
+        ministries = {
+            ministry_key(row.name): row.id for row in connection.execute(select(ministry.c.id, ministry.c.name))
+        }
+        reading = _lists_to_read(connection, today)
+        sittings = dict(
+            connection.execute(select(sitting.c.date, sitting.c.session).where(sitting.c.lok_sabha == LOK_SABHA)).all()
+        )
+        times = {
+            row.member_id: (row.first, row.last)
+            for row in connection.execute(
+                select(
+                    attendance.c.member_id,
+                    func.min(attendance.c.date).label("first"),
+                    func.max(attendance.c.date).label("last"),
+                ).group_by(attendance.c.member_id)
+            )
+        }
+        offices = held_offices(connection)
+        days_by_session = {} if per_member or reading is None else _question_days_by_session(connection, reading.session, today)
+    if not members:
+        log.warning("No Members are loaded, so no Questions are: run the members step first")
+        return 0
+    if reading is None:
+        return 0
+    session = reading.session
+    memberships: dict[int, list[int]] = {}
+    for row in members:
+        memberships.setdefault(row.mpsno, []).append(row.id)
+
+    if per_member or not days_by_session:
+        if not per_member:
+            log.warning(
+                "No Sitting periods are loaded to fetch Questions by answerdate; falling back to per-Member fetch"
+            )
+        found, askers, fetched_at, sources = _fetch_questions_per_member(client, memberships, session)
+    else:
+        name_index = _question_name_index((row.mpsno, row.name) for row in members)
+        found = {}
+        askers = {}
+        fetched_at = {}
+        sources = []
+        multi_warned: set[int] = set()
+        for sess, days in days_by_session.items():
+            session_found: dict[tuple[int, QuestionType, int], AskedQuestion] = {}
+            session_fetched_at: dict[tuple[int, QuestionType, int], datetime] = {}
+            session_sources: list[dict[str, Any]] = []
+            for day in days:
+                fetched = client.questions_on_date(sess, day)
+                session_sources.append(
+                    {
+                        "record_type": questions_date_source(day, session),
+                        "url": fetched.url,
+                        "fetched_at": fetched.fetched_at,
+                    }
+                )
+                for key, times_listed in Counter(q.key for q in fetched.value).items():
+                    if times_listed > 1:
+                        log.warning(
+                            "Questions on %s (Session %d) list %s Question %d %d times",
+                            day, sess, key[1], key[2], times_listed,
+                        )  # fmt: skip
+                for q in fetched.value:
+                    known = session_found.setdefault(q.key, q)
+                    if known != q:
+                        log.warning(
+                            "%s Question %d of Session %d differs on %s; the first is loaded: %r, %r",
+                            q.type, q.number, q.session, day, known, q,
+                        )  # fmt: skip
+                    session_fetched_at[q.key] = min(
+                        session_fetched_at.get(q.key, fetched.fetched_at), fetched.fetched_at
+                    )
+            resolved, reason = _resolve_question_askers(session_found.values(), name_index)
+            if resolved is None:
+                log.warning("Falling back to per-Member question fetch for Session %d: %s", sess, reason)
+                fb_found, fb_askers, fb_fetched_at, fb_sources = _fetch_questions_per_member(client, memberships, sess)
+                found.update(fb_found)
+                askers.update(fb_askers)
+                fetched_at.update(fb_fetched_at)
+                sources.extend(fb_sources)
+            else:
+                for mpsno in sorted({m for ms in resolved.values() for m in ms}):
+                    if len(memberships[mpsno]) > 1 and mpsno not in multi_warned:
+                        multi_warned.add(mpsno)
+                        log.warning(
+                            "LS %d holds %d Memberships of the %dth Lok Sabha, and their list of Questions does not "
+                            "say which a Question is for; they are left out of their Questions' askers",
+                            mpsno, len(memberships[mpsno]), LOK_SABHA,
+                        )  # fmt: skip
+                found.update(session_found)
+                askers.update(resolved)
+                fetched_at.update(session_fetched_at)
+                sources.extend(session_sources)
     for key, q in sorted(found.items()):
         if len(q.askers) != len(askers[key]):
             log.warning(
@@ -1368,13 +1549,7 @@ def load_questions(engine: Engine, client: SourceClient) -> int:
         )
         stale = QUESTIONS_SOURCES if session is None else questions_session_sources(session)
         connection.execute(delete(record_source).where(record_source.c.record_type.startswith(stale)))
-        connection.execute(
-            insert(record_source),
-            [
-                {"record_type": questions_source(mpsno, session), "url": fetched.url, "fetched_at": fetched.fetched_at}
-                for mpsno, fetched in lists.items()
-            ],
-        )
+        connection.execute(insert(record_source), sources)
     return len(found)
 
 
@@ -1657,6 +1832,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         action="store_true",
         help="load nothing unless today (IST) is a Sitting day by the loaded calendar",
     )
+    parser.add_argument(
+        "--per-member-questions",
+        action="store_true",
+        help="fetch Questions per Member (memberCode) instead of by answerdate",
+    )
     args = parser.parse_args(argv)
     if unknown := [step for step in args.steps if step not in STEPS]:
         parser.error(f"no such step: {', '.join(unknown)}")
@@ -1683,7 +1863,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         load, what = STEPS[step]
         if step == "sessions":
             calendar = None  # This step replaces the calendar read above.
-        count = load_papers(engine, client, calendar) if step == "papers" else load(engine, client)
+        if step == "papers":
+            count = load_papers(engine, client, calendar)
+        elif step == "questions":
+            count = load_questions(engine, client, per_member=args.per_member_questions)
+        else:
+            count = load(engine, client)
         print(f"Loaded {count} {what}.")
 
 

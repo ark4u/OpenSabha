@@ -279,5 +279,5 @@ def recorded(engine: Engine, *edited: SavedResponse, questions: bool = False) ->
         load_the_rest()
     load_attendance(engine, site.client(FETCHED))
     if questions:
-        load_questions(engine, site.client(FETCHED))
+        load_questions(engine, site.client(FETCHED), per_member=True)
     return site

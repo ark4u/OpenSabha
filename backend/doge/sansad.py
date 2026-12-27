@@ -346,7 +346,25 @@ class Rank(StrEnum):
 
 # Titles sansad.in writes before names. A search may leave them out or add them.
 TITLES = frozenset(
-    {"shri", "sri", "smt", "shrimati", "dr", "prof", "adv", "ms", "mr", "mrs", "km", "kumari", "thiru", "com"}
+    {
+        "shri",
+        "sri",
+        "smt",
+        "shrimati",
+        "dr",
+        "prof",
+        "adv",
+        "ms",
+        "mr",
+        "mrs",
+        "km",
+        "kumari",
+        "thiru",
+        "com",
+        "md",
+        "mohd",
+        "mohammad",
+    }
 )
 
 
@@ -720,18 +738,20 @@ class SourceClient:
         fetched = self._get_json(path, params, keep=POSITION_FIELDS)
         return Fetched(fetched.url, fetched.fetched_at, _parse_positions(fetched.url, fetched.value, field))
 
-    def questions_asked_by(self, mpsno: int, session: int | None = None) -> Fetched[list[AskedQuestion]]:
-        """Every Question a Member has asked in the 18th Lok Sabha, alone or jointly, as the
-        Questions and answers search lists them by the Member's number (its `memberCode`
-        filter, which the search's own Member list fills with `mpNo`); with `session`,
-        only those of that Session (its `sessionNumber` filter). A Question is listed once
-        it is answered. The list comes in pages; the result is dated by its first."""
+    def _questions_filtered(
+        self,
+        filters: Mapping[str, str | int],
+        *,
+        session: int | None = None,
+        answer_date: date | None = None,
+    ) -> Fetched[list[AskedQuestion]]:
+        """Read every page of the Questions and answers search matching `filters`; the
+        result is dated by its first page."""
 
         def page(number: int) -> tuple[Fetched[Any], list[AskedQuestion], int]:
             params: dict[str, str | int] = {
                 "loksabhaNo": LOK_SABHA,
-                **({"sessionNumber": session} if session is not None else {}),
-                "memberCode": mpsno,
+                **filters,
                 "pageNo": number,
                 "pageSize": QUESTIONS_PAGE_SIZE,
                 "locale": "en",
@@ -751,7 +771,31 @@ class SourceClient:
             raise ShapeChanged(first.url, f"the list gives {len(questions)} of the {total} Questions it counts")
         if session is not None and (other := next((q for q in questions if q.session != session), None)):
             raise ShapeChanged(first.url, f"the list for Session {session} gives a Question of Session {other.session}")
+        if answer_date is not None and (other := next((q for q in questions if q.answer_date != answer_date), None)):
+            raise ShapeChanged(first.url, f"the list for {answer_date} gives a Question answered on {other.answer_date}")
         return Fetched(first.url, first.fetched_at, questions)
+
+    def questions_asked_by(self, mpsno: int, session: int | None = None) -> Fetched[list[AskedQuestion]]:
+        """Every Question a Member has asked in the 18th Lok Sabha, alone or jointly, as the
+        Questions and answers search lists them by the Member's number (its `memberCode`
+        filter, which the search's own Member list fills with `mpNo`); with `session`,
+        only those of that Session (its `sessionNumber` filter). A Question is listed once
+        it is answered. The list comes in pages; the result is dated by its first."""
+        filters: dict[str, str | int] = {}
+        if session is not None:
+            filters["sessionNumber"] = session
+        filters["memberCode"] = mpsno
+        return self._questions_filtered(filters, session=session)
+
+    def questions_on_date(self, session: int, day: date) -> Fetched[list[AskedQuestion]]:
+        """Every Question answered on `day` in `session` of the 18th Lok Sabha, queried
+        by `answerdate` without `memberCode`. The list comes in pages; the result is
+        dated by its first."""
+        return self._questions_filtered(
+            {"sessionNumber": session, "answerdate": day.strftime("%d.%m.%Y")},
+            session=session,
+            answer_date=day,
+        )
 
     def office_holders(self, page: OfficePage) -> Fetched[OfficeHolders]:
         """The present and former holders of an Office, from the data of its Lok Sabha page."""

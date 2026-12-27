@@ -11,16 +11,22 @@ import copy
 import gzip
 import json
 import logging
+from datetime import date
 from functools import cache
 from typing import Any
 
 import psycopg
 import pytest
-from sqlalchemy import Engine, select, text
+from sqlalchemy import Engine, insert, select, text
 
-from doge.db import member, question, raw_response
-from doge.loader import load_questions
-from doge.sansad import FetchFailed, SavedResponse, ShapeChanged
+from doge.db import member, person, question, question_asker, raw_response, record_source
+from doge.loader import (
+    _question_name_index,
+    _resolve_question_askers,
+    load_questions,
+)
+from doge.loader import main as loader_main
+from doge.sansad import FetchFailed, QuestionType, SavedResponse, ShapeChanged, _parse_question
 from tests.conftest import FETCHED, FIXTURES, QUESTIONS, Site, at, recorded
 
 MANI_A, NAVASKANI_K, RAJNATH = 5814, 4962, 4268
@@ -60,13 +66,49 @@ def answer(
 
 
 def load(engine: Engine, site: Site, *answers: SavedResponse, clock: str = "2026-12-18 10:17") -> int:
-    """Loads Questions from `answers`, and an empty list, whole and of Session 9, for every
-    other Member."""
+    """Loads Questions in per-Member mode from `answers`, and an empty list, whole and
+    of Session 9, for every other Member."""
     with engine.connect() as connection:
         everyone = connection.execute(select(member.c.mpsno).distinct()).scalars().all()
     empty = [answer(mpsno, [], session=session) for mpsno in everyone for session in (None, 9)]
     site.transport.saved = [*answers, *empty, *site.transport.saved]
-    return load_questions(engine, site.client(at(clock)))
+    return load_questions(engine, site.client(at(clock)), per_member=True)
+
+
+def date_answer(
+    session: int, day: date, listed: list[dict[str, Any]], total: int | None = None, page: int = 1
+) -> SavedResponse:
+    """One page of a day's Questions fetched by `answerdate` without `memberCode`."""
+    url = (
+        "https://sansad.in/api_ls/question/qetFilteredQuestionsAns?loksabhaNo=18"
+        f"&sessionNumber={session}&answerdate={day:%d.%m.%Y}&pageNo={page}&pageSize=1000&locale=en"
+    )
+    return SavedResponse(
+        url, FETCHED.now(), 200, [{"listOfQuestions": listed, "totalRecordSize": len(listed) if total is None else total}]
+    )
+
+
+@cache
+def _all_saved_questions() -> tuple[dict[tuple[int, QuestionType, int], dict[str, Any]], dict[tuple[int, QuestionType, int], set[int]]]:
+    """Every unique Question in the 19 Dec 2026 fixture and its ground-truth `mpsno` set."""
+    data = json.loads(gzip.decompress((FIXTURES / QUESTIONS).read_bytes()))
+    raw_by_key: dict[tuple[int, QuestionType, int], dict[str, Any]] = {}
+    truth: dict[tuple[int, QuestionType, int], set[int]] = {}
+    for r in data:
+        mpsno = int(r["url"].split("memberCode=")[1].split("&")[0])
+        for q in r["body"][0]["listOfQuestions"]:
+            key = (int(q["sessionNo"]), QuestionType(q["type"]), int(q["quesNo"]))
+            raw_by_key.setdefault(key, q)
+            truth.setdefault(key, set()).add(mpsno)
+    return raw_by_key, truth
+
+
+def _seed_prior_full_read(engine: Engine, when: str) -> None:
+    with engine.begin() as connection:
+        connection.execute(
+            insert(record_source),
+            [{"record_type": "questions/date-2024-06-24", "url": "https://sansad.in/", "fetched_at": at(when).now()}],
+        )
 
 
 def test_a_joint_question_is_matched_to_each_asker_by_their_number_not_their_name(engine: Engine) -> None:
@@ -223,3 +265,235 @@ def test_later_runs_read_the_session_underway_and_every_whole_list_once_after_it
         caplog.clear()
         assert load(engine, site, clock="2027-01-01 06:00") == 0
         assert "nothing to read" in caplog.text
+
+
+def test_questions_on_date_paginates_and_validates_session_and_date(engine: Engine) -> None:
+    site = recorded(engine)
+    raw_by_key, _ = _all_saved_questions()
+    aug_12 = [q for q in raw_by_key.values() if q["sessionNo"] == "8" and q["date"] == "12.08.2026"]
+    assert len(aug_12) == 250
+    day = date(2026, 8, 12)
+
+    site.transport.saved = [
+        date_answer(8, day, aug_12[:150], total=250, page=1),
+        date_answer(8, day, aug_12[150:], total=250, page=2),
+    ]
+    fetched = site.client(FETCHED).questions_on_date(8, day)
+    assert len(fetched.value) == 250
+    assert "answerdate=12.08.2026" in fetched.url
+    assert "memberCode=" not in fetched.url
+
+    wrong_session = [copy.deepcopy(aug_12[0]) | {"sessionNo": "7"}]
+    site.transport.saved = [date_answer(8, day, wrong_session)]
+    with pytest.raises(ShapeChanged, match="the list for Session 8 gives a Question of Session 7"):
+        site.client(FETCHED).questions_on_date(8, day)
+
+    wrong_date = [copy.deepcopy(aug_12[0]) | {"date": "11.08.2026"}]
+    site.transport.saved = [date_answer(8, day, wrong_date)]
+    with pytest.raises(ShapeChanged, match="gives a Question answered on 2026-08-11"):
+        site.client(FETCHED).questions_on_date(8, day)
+
+
+def test_answerdate_mode_matches_all_250_questions_on_12_aug_2026(engine: Engine) -> None:
+    site = recorded(engine)
+    _seed_prior_full_read(engine, "2026-07-19 06:00")
+    raw_by_key, truth = _all_saved_questions()
+    aug_12 = [q for q in raw_by_key.values() if q["sessionNo"] == "8" and q["date"] == "12.08.2026"]
+    expected = {k: truth[k] for k, q in raw_by_key.items() if q["sessionNo"] == "8" and q["date"] == "12.08.2026"}
+    assert len(expected) == 250
+
+    requested: list[str] = []
+    original_get = site.transport.get
+
+    def tracking_get(url: str) -> Any:
+        requested.append(url)
+        return original_get(url)
+
+    site.transport.get = tracking_get  # type: ignore[method-assign]
+    weekdays = [date(2026, 7, d) for d in range(20, 32)] + [date(2026, 8, d) for d in range(1, 13)]
+    site.transport.saved = [
+        date_answer(8, d, aug_12 if d == date(2026, 8, 12) else [])
+        for d in weekdays
+        if d.weekday() < 5
+    ]
+
+    loaded = load_questions(engine, site.client(at("2026-08-12 20:00")))
+    assert loaded == 250
+    assert all("answerdate=" in url and "memberCode=" not in url for url in requested)
+    assert len(requested) == 18
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            select(question.c.session, question.c.type, question.c.number, member.c.mpsno)
+            .join(question_asker, question_asker.c.question_id == question.c.id)
+            .join(member, member.c.id == question_asker.c.member_id)
+        ).all()
+        sources = connection.execute(select(record_source.c.record_type)).scalars().all()
+
+    actual: dict[tuple[int, QuestionType, int], set[int]] = {}
+    for sess, kind, number, mpsno in rows:
+        actual.setdefault((sess, QuestionType(kind), number), set()).add(mpsno)
+    assert actual == expected
+    assert any(s == "questions/session-8/date-2026-08-12" for s in sources)
+
+
+def test_full_fixture_name_resolution_matches_34716_of_34720_and_flags_only_4_empty_rows(engine: Engine) -> None:
+    recorded(engine)
+    with engine.connect() as connection:
+        members = connection.execute(
+            select(member.c.mpsno, person.c.name)
+            .join(person, person.c.mpsno == member.c.mpsno)
+            .where(member.c.lok_sabha == 18)
+        ).all()
+    index = _question_name_index(members)
+    raw_by_key, truth = _all_saved_questions()
+    parsed = {key: _parse_question("fixture", raw) for key, raw in raw_by_key.items()}
+
+    exact = 0
+    empty: list[tuple[int, QuestionType, int]] = []
+    other_failures: list[tuple[tuple[int, QuestionType, int], str]] = []
+    for key, q in sorted(parsed.items()):
+        resolved, reason = _resolve_question_askers([q], index)
+        if resolved is None:
+            assert reason is not None
+            if "lists no askers (member=[])" in reason:
+                empty.append(key)
+            else:
+                other_failures.append((key, reason))
+        else:
+            assert resolved[key] == truth[key], f"Mismatch for {key}: {resolved[key]} != {truth[key]}"
+            exact += 1
+
+    assert len(parsed) == 34720
+    assert exact == 34716
+    assert other_failures == []
+    assert empty == [
+        (4, QuestionType.UNSTARRED, 2482),
+        (4, QuestionType.UNSTARRED, 2511),
+        (4, QuestionType.UNSTARRED, 2524),
+        (4, QuestionType.UNSTARRED, 2525),
+    ]
+    # Sessions 2, 3, 5, 6, 7, 8 all resolve 100% cleanly without fallback.
+    for sess in (2, 3, 5, 6, 7, 8):
+        sess_questions = [q for q in parsed.values() if q.session == sess]
+        resolved, reason = _resolve_question_askers(sess_questions, index)
+        assert reason is None and resolved is not None
+
+
+def test_answerdate_mode_session_day_makes_one_request_instead_of_545(engine: Engine) -> None:
+    site = recorded(engine)
+    _seed_prior_full_read(engine, "2026-12-18 09:00")
+    first = entry(saved_list(MANI_A), 8, 4028) | {"sessionNo": "9", "quesNo": 101, "date": "21.12.2026"}
+    requested: list[str] = []
+    original_get = site.transport.get
+
+    def tracking_get(url: str) -> Any:
+        requested.append(url)
+        return original_get(url)
+
+    site.transport.get = tracking_get  # type: ignore[method-assign]
+    site.transport.saved = [date_answer(9, date(2026, 12, 21), [first])]
+
+    assert load_questions(engine, site.client(at("2026-12-21 20:00"))) == 1
+    assert len(requested) == 1
+    assert "answerdate=21.12.2026" in requested[0]
+    assert "memberCode=" not in requested[0]
+    assert [a["name"] for a in site.get("/questions/9-unstarred-101", FETCHED)["askers"]] == ["Mani A"]
+
+
+@pytest.mark.parametrize(
+    ("bad_askers", "expected_log"),
+    [
+        ([], "lists no askers (member=[])"),
+        (["Shri Nobody Here"], "names unresolved asker 'Shri Nobody Here'"),
+    ],
+)
+def test_answerdate_mode_falls_back_to_per_member_on_empty_or_unresolved_name(
+    engine: Engine, caplog: pytest.LogCaptureFixture, bad_askers: list[str], expected_log: str
+) -> None:
+    site = recorded(engine)
+    _seed_prior_full_read(engine, "2026-12-18 09:00")
+    q_date = entry(saved_list(MANI_A), 8, 4028) | {
+        "sessionNo": "9",
+        "quesNo": 101,
+        "date": "21.12.2026",
+        "member": bad_askers,
+    }
+    with engine.connect() as connection:
+        everyone = connection.execute(select(member.c.mpsno).distinct()).scalars().all()
+    site.transport.saved = [
+        date_answer(9, date(2026, 12, 21), [q_date]),
+        answer(MANI_A, [q_date], session=9),
+        *(answer(mpsno, [], session=9) for mpsno in everyone if mpsno != MANI_A),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="doge.loader"):
+        assert load_questions(engine, site.client(at("2026-12-21 20:00"))) == 1
+
+    assert "Falling back to per-Member question fetch for Session 9" in caplog.text
+    assert expected_log in caplog.text
+    assert [a["name"] for a in site.get("/questions/9-unstarred-101", FETCHED)["askers"]] == ["Mani A"]
+
+
+def test_answerdate_mode_falls_back_on_ambiguous_name_without_guessing(
+    engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    site = recorded(engine)
+    _seed_prior_full_read(engine, "2026-12-18 09:00")
+    # Verify ambiguity directly in the resolver and end-to-end via load_questions.
+    sample = _parse_question(
+        "fixture",
+        entry(saved_list(MANI_A), 8, 4028) | {"sessionNo": "9", "quesNo": 101, "date": "21.12.2026"},
+    )
+    resolved, reason = _resolve_question_askers([sample], _question_name_index([(5814, "Mani A"), (9999, "Shri A Mani")]))
+    assert resolved is None
+    assert reason is not None and "ambiguous asker" in reason and "5814, 9999" in reason
+
+    # Now add a second 18th LS Member with the same normalized name in Postgres.
+    with engine.begin() as connection:
+        connection.execute(insert(person), [{"mpsno": 9999, "name": "Mani A"}])
+        const_id = connection.execute(select(member.c.constituency_id).where(member.c.mpsno == MANI_A)).scalar_one()
+        connection.execute(
+            insert(member),
+            [
+                {
+                    "lok_sabha": 18,
+                    "mpsno": 9999,
+                    "constituency_id": const_id,
+                    "slug": "9999-duplicate",
+                    "sitting": True,
+                    "listed_at": FETCHED.now(),
+                }
+            ],
+        )
+        everyone = connection.execute(select(member.c.mpsno).distinct()).scalars().all()
+    q_date = entry(saved_list(MANI_A), 8, 4028) | {"sessionNo": "9", "quesNo": 101, "date": "21.12.2026"}
+    site.transport.saved = [
+        date_answer(9, date(2026, 12, 21), [q_date]),
+        answer(MANI_A, [q_date], session=9),
+        *(answer(mpsno, [], session=9) for mpsno in everyone if mpsno != MANI_A),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="doge.loader"):
+        assert load_questions(engine, site.client(at("2026-12-21 20:00"))) == 1
+
+    assert "Falling back to per-Member question fetch for Session 9" in caplog.text
+    assert "ambiguous asker" in caplog.text
+    assert [a["name"] for a in site.get("/questions/9-unstarred-101", FETCHED)["askers"]] == ["Mani A"]
+
+
+def test_cli_per_member_questions_flag(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> None:
+    recorded_calls: list[bool] = []
+
+    def fake_load_questions(_engine: Engine, _client: Any, *, per_member: bool = False) -> int:
+        recorded_calls.append(per_member)
+        return 0
+
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    monkeypatch.setattr("doge.loader.load_questions", fake_load_questions)
+    monkeypatch.setattr("doge.loader.STEPS", {"questions": (fake_load_questions, "Questions")})
+
+    loader_main(["questions"])
+    loader_main(["questions", "--per-member-questions"])
+
+    assert recorded_calls == [False, True]
