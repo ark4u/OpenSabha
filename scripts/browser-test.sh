@@ -64,7 +64,7 @@ tags=()
 for state in "${states[@]}"; do tags+=("${state%% *}"); done
 
 compose up --detach --build --wait
-load_at "$DOGE_FIXED_NOW" sessions members offices attendance bills video questions "${replays[@]}"
+load_at "$DOGE_FIXED_NOW" --per-member-questions sessions members offices attendance bills video questions "${replays[@]}"
 # The day papers each state's day would have seen, read at that day's time; and, for the
 # Sitting pages' test, those of 1 Dec 2026 read that evening, which first reads 30 Nov.
 # All five timestamps run in one container so Python and the fixture file load once.

@@ -84,6 +84,17 @@ def questions_source(mpsno: int, session: int | None = None) -> str:
     return f"questions/{mpsno}" if session is None else f"{questions_session_sources(session)}{mpsno}"
 
 
+def questions_date_source(day: date, session: int | None = None) -> str:
+    """Each date's list of Questions read without `memberCode` has its own row: under
+    its Session prefix when read for one Session underway, or directly under
+    QUESTIONS_SOURCES for a full load."""
+    return (
+        f"questions/date-{day.isoformat()}"
+        if session is None
+        else f"{questions_session_sources(session)}date-{day.isoformat()}"
+    )
+
+
 def questions_session_sources(session: int) -> str:
     """The start shared by the rows of the Members' lists of one Session."""
     return f"{QUESTIONS_SESSION_SOURCES}{session}/"
