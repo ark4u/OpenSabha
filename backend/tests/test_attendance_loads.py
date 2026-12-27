@@ -5,19 +5,22 @@ them edited in the test."""
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, func, insert, select
+from sqlalchemy import Engine, Text, delete, func, insert, literal_column, select
 
 from doge import loader
-from doge.db import attendance, member, party_snapshot, raw_response
-from doge.loader import load_attendance
+from doge.db import attendance, member, party_snapshot, raw_response, sitting
+from doge.loader import load_attendance, load_members, load_sessions
 from doge.sansad import SavedResponse, ShapeChanged
 from tests.conftest import (
     ATTENDANCE,
+    ATTENDANCE_LIST,
     CALENDAR,
     COUNCIL,
     FETCHED,
@@ -26,8 +29,11 @@ from tests.conftest import (
     OFFICE_PAGES,
     POSITIONS,
     VACANT,
+    Site,
     at,
+    entry,
     recorded,
+    saved,
     saved_attendance,
     saved_offices,
 )
@@ -83,7 +89,8 @@ def test_disagreements_with_the_histories_and_offices_are_reported_and_the_lists
 
 
 def test_every_code_for_signing_counts_as_signed_and_not_required_counts_in_neither(engine: Engine) -> None:
-    before = recorded(engine).get(DHARMAPURI, FETCHED)["attendance"]
+    site = recorded(engine)
+    before = site.get(DHARMAPURI, FETCHED)["attendance"]
     not_signed, signed = days_coded(MANI_A, "NS"), days_coded(MANI_A, "S")
     edited = []
     # Three days on which Mani A did not sign become the register's other ways of signing;
@@ -93,7 +100,9 @@ def test_every_code_for_signing_counts_as_signed_and_not_required_counts_in_neit
         line(answer, MANI_A)["attendanceStatus"] = code
         edited.append(answer)
 
-    after = recorded(engine, *edited).get(DHARMAPURI, FETCHED)["attendance"]
+    site.transport.saved = [*edited, *site.transport.saved]
+    load_attendance(engine, site.client(FETCHED), every_list=True)
+    after = site.get(DHARMAPURI, FETCHED)["attendance"]
 
     assert (after["signed"], after["sittings"]) == (before["signed"] + 3 - 1, before["sittings"] - 1)
     # No Office explains the day they were not required to sign.
@@ -180,7 +189,7 @@ def test_an_answer_that_cannot_be_trusted_fails_loudly_and_keeps_the_attendance_
     line(answer, MANI_A)["attendanceStatus"] = "P"
     site.transport.saved = [answer, *site.transport.saved]
     with pytest.raises(ShapeChanged, match="Member 5814 has an attendance code the register's legend does not give: 'P'"):
-        load_attendance(engine, site.client(at("2026-12-19 06:00")))
+        load_attendance(engine, site.client(at("2026-12-19 06:00")), every_list=True)
 
     assert site.get(DHARMAPURI, FETCHED) == before
 
@@ -224,3 +233,193 @@ def test_one_run_asks_for_each_position_history_once(
     # The offices step reads every Member's; the attendance step dates the Vacancies by them.
     assert len(asked) == len(set(asked)) == len(members)
     assert vacated > 0
+
+
+def all_sittings() -> list[str]:
+    return [day_of(answer.url) for answer in saved_attendance()]
+
+
+def day_of(url: str) -> str:
+    """The Sitting an attendance list's address is for, written YYYY-MM-DD."""
+    return url.split(ATTENDANCE_LIST)[1][:10].replace("/", "-")
+
+
+def lists_archived(engine: Engine) -> list[str]:
+    """The Sitting of each attendance list asked for so far, in the order asked."""
+    asked = select(raw_response.c.url).where(raw_response.c.url.contains(ATTENDANCE_LIST)).order_by(raw_response.c.id)
+    with engine.connect() as connection:
+        return [day_of(url) for url in connection.execute(asked).scalars()]
+
+
+def read_again(site: Site, when: str, every_list: bool = False) -> list[str]:
+    """Runs the attendance step at an IST time, and returns the Sittings whose lists it asked for."""
+    before = len(lists_archived(site.engine))
+    load_attendance(site.engine, site.client(at(when)), every_list=every_list)
+    return lists_archived(site.engine)[before:]
+
+
+def stored(engine: Engine) -> tuple[set[Any], set[Any]]:
+    """Every entry loaded, and the day each vacated seat fell vacant."""
+    with engine.connect() as connection:
+        entries = connection.execute(select(attendance.c.member_id, attendance.c.date, attendance.c.code)).all()
+        vacated = connection.execute(select(member.c.id, member.c.vacated_on)).all()
+    return {tuple(row) for row in entries}, {tuple(row) for row in vacated}
+
+
+def written_in(engine: Engine) -> dict[str, set[str]]:
+    """The transactions that wrote each Sitting's entries: unchanged while its rows are left alone."""
+    written = select(attendance.c.date, literal_column("attendance.xmin::text", Text)).distinct()
+    with engine.connect() as connection:
+        rows = connection.execute(written).all()
+    found: dict[str, set[str]] = {}
+    for day, transaction in rows:
+        found.setdefault(day.isoformat(), set()).add(transaction)
+    return found
+
+
+def test_the_next_day_s_run_reads_no_settled_list_and_writes_no_entry(
+    engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="doge.loader"):
+        site = recorded(engine)
+        first_reports = [r.getMessage() for r in caplog.records if r.funcName.startswith("_check")][-3:]
+        caplog.clear()
+        assert lists_archived(engine) == all_sittings()
+        loaded, written = stored(engine), written_in(engine)
+        page, sitting_page = site.get(DHARMAPURI, FETCHED), site.get("/sittings/2025-02-03", FETCHED)
+
+        assert read_again(site, "2026-12-19 05:30") == []
+
+    assert (stored(engine), written_in(engine)) == (loaded, written)
+    # The pages still date the lists by when they were really read.
+    assert site.get(DHARMAPURI, FETCHED) == page
+    assert site.get("/sittings/2025-02-03", FETCHED) == sitting_page
+    # The Members' times and the Offices are checked against the stored entries all the same.
+    assert caplog.messages == first_reports
+
+
+def test_new_unpublished_and_recent_lists_are_read_every_day(engine: Engine) -> None:
+    # On 14 Dec the debate dates do not give the Sitting of 3 Dec yet, and one old list is empty.
+    debates = saved("debate-dates-session-8-2026-12-18.json")
+    debates.body.remove("2026-12-03")
+    unpublished = day_list("2025-02-03")
+    unpublished.body.clear()
+    site = recorded(engine, debates, unpublished, attendance_at=at("2026-12-14 05:30"))
+    assert lists_archived(engine) == [day for day in all_sittings() if day != "2026-12-03"]
+    assert read_again(site, "2026-12-14 12:00") == ["2025-02-03", "2026-11-30", "2026-12-01"]
+
+    # The next day both are out, and a code of 1 Dec, 14 days before, is corrected.
+    corrected = day_list("2026-12-01")
+    line(corrected, MANI_A)["attendanceStatus"] = "NS@"
+    published = [r for r in site.transport.saved if r is not debates and r is not unpublished]
+    site.transport.saved = [corrected, *published]
+    load_sessions(engine, site.client(at("2026-12-15 05:30")))
+    assert read_again(site, "2026-12-15 05:30") == ["2025-02-03", "2026-12-01", "2026-12-03"]
+
+    codes = [e["code"] for e in site.get("/sittings/2026-12-01", FETCHED)["attendance"]["entries"] if e["name"] == "Mani A"]
+    assert codes == ["NS@"]
+    # What is loaded is what reading every list gives.
+    loaded = stored(engine)
+    assert read_again(site, "2026-12-15 06:00", every_list=True) == all_sittings()
+    assert stored(engine) == loaded
+
+
+def test_every_list_is_read_again_a_week_later_and_only_a_corrected_sitting_is_written(engine: Engine) -> None:
+    site = recorded(engine)
+    signed, written = site.get(DHARMAPURI, FETCHED)["attendance"]["signed"], written_in(engine)
+    corrected_day = days_coded(MANI_A, "NS")[0]
+    corrected = day_list(corrected_day)
+    line(corrected, MANI_A)["attendanceStatus"] = "S"
+    site.transport.saved = [corrected, *site.transport.saved]
+
+    # Six days on, the correction is not seen yet, whatever the time of day.
+    assert read_again(site, "2026-12-24 23:00") == []
+    assert site.get(DHARMAPURI, FETCHED)["attendance"]["signed"] == signed
+
+    # The daily run of the seventh day reads every list, though not quite seven days have passed.
+    assert read_again(site, "2026-12-25 05:30") == all_sittings()
+    after = site.get(DHARMAPURI, FETCHED)["attendance"]
+    assert after["signed"] == signed + 1
+    assert after["source"]["fetched_at"] == "2026-12-25T05:30:00+05:30"
+    now = written_in(engine)
+    assert [day for day in written if now[day] != written[day]] == [corrected_day]
+
+    assert read_again(site, "2026-12-26 05:30") == []
+
+
+def test_a_member_loaded_after_the_lists_that_name_them_gets_their_entries(engine: Engine) -> None:
+    members = saved(MEMBERS)
+    members.body["membersDtoList"].remove(entry(members, MANI_A))
+    members.body["metaDatasDto"]["totalElements"] -= 1
+    site = recorded(engine, members)
+    site.get(DHARMAPURI, FETCHED, status=404)
+
+    site.transport.saved = [r for r in site.transport.saved if r is not members]
+    load_members(engine, site.client(at("2026-12-19 05:30")))
+    assert read_again(site, "2026-12-19 05:30") == all_sittings()
+
+    page = site.get(DHARMAPURI, FETCHED)
+    assert page["time_in_house"] == {"first_sitting": "2024-06-24", "last_sitting": "2026-12-03"}
+    assert read_again(site, "2026-12-20 05:30") == []
+
+
+def test_a_member_who_has_not_sat_yet_does_not_have_every_list_read_every_day(engine: Engine) -> None:
+    edited = saved_attendance()
+    for answer in edited:
+        answer.body.remove(line(answer, MANI_A))
+    site = recorded(engine, *edited)
+
+    # The lists were read the day the Member was first loaded, perhaps before that, so once more.
+    assert read_again(site, "2026-12-19 05:30") == all_sittings()
+    assert read_again(site, "2026-12-20 05:30") == []
+
+
+def test_stored_entries_that_no_longer_belong_are_removed_without_reading_their_lists(engine: Engine) -> None:
+    site = recorded(engine)
+    with engine.begin() as connection:
+        # The debate dates no longer give a Sitting, and Mani A comes to hold a second
+        # Membership, so the lists do not say which one their entries are for.
+        connection.execute(delete(sitting).where(sitting.c.date == date(2025, 2, 3)))
+        now = connection.execute(select(member).where(member.c.mpsno == MANI_A)).one()._asdict()
+        del now["id"]
+        other = select(member.c.constituency_id).where(member.c.mpsno != MANI_A).limit(1).scalar_subquery()
+        connection.execute(insert(member).values(now | {"slug": "second", "sitting": False, "constituency_id": other}))
+
+    assert read_again(site, "2026-12-19 05:30") == []
+
+    entries, _ = loaded = stored(engine)
+    with engine.connect() as connection:
+        mani_a = set(connection.execute(select(member.c.id).where(member.c.mpsno == MANI_A)).scalars())
+    assert not [e for e in entries if e[1] == date(2025, 2, 3) or e[0] in mani_a]
+    read_again(site, "2026-12-19 06:00", every_list=True)
+    assert stored(engine) == loaded
+
+
+def test_all_attendance_reads_every_list_however_recently_it_was_read(
+    engine: Engine, database_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    site = recorded(engine)
+    signed = site.get(DHARMAPURI, FETCHED)["attendance"]["signed"]
+    corrected = day_list(days_coded(MANI_A, "NS")[0])
+    line(corrected, MANI_A)["attendanceStatus"] = "S"
+    first = tmp_path / "corrected.json"
+    first.write_text(
+        json.dumps({"url": corrected.url, "fetched_at": "2026-12-18T12:00:00+05:30", "status": 200, "body": corrected.body})
+    )
+    replay = [f"--replay={path}" for path in (first, FIXTURES / ATTENDANCE, FIXTURES / POSITIONS)]
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("DOGE_FIXED_NOW", at("2026-12-18 12:00").now().isoformat())
+
+    loader.main(["attendance", *replay])
+    assert lists_archived(engine) == all_sittings()
+    assert site.get(DHARMAPURI, FETCHED)["attendance"]["signed"] == signed
+
+    loader.main(["attendance", "--all-attendance", *replay])
+    assert lists_archived(engine) == all_sittings() * 2
+    assert site.get(DHARMAPURI, FETCHED)["attendance"]["signed"] == signed + 1
+
+
+def test_all_attendance_without_the_attendance_step_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        loader.main(["papers", "--all-attendance"])
+    assert "--all-attendance needs the attendance step" in capsys.readouterr().err

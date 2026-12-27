@@ -253,11 +253,13 @@ def names(found: dict[str, Any]) -> list[str]:
     return [c["member"]["name"] for c in found["results"]]
 
 
-def recorded(engine: Engine, *edited: SavedResponse, questions: bool = False) -> Site:
+def recorded(
+    engine: Engine, *edited: SavedResponse, questions: bool = False, attendance_at: FixedClock = FETCHED
+) -> Site:
     """Every saved answer loaded at FETCHED, step by step as the loader runs them: the
     calendar and debate dates, the Member lists, the Offices and every Sitting's
-    attendance list, and with `questions` every Member's list of Questions. Edited
-    copies of saved answers go in front, so they answer instead."""
+    attendance list (at `attendance_at`), and with `questions` every Member's list of
+    Questions. Edited copies of saved answers go in front, so they answer instead."""
     site = Site(
         engine,
         *edited,
@@ -277,7 +279,7 @@ def recorded(engine: Engine, *edited: SavedResponse, questions: bool = False) ->
         start_from(engine, "sessions, members and offices", load_the_rest)
     else:
         load_the_rest()
-    load_attendance(engine, site.client(FETCHED))
+    load_attendance(engine, site.client(attendance_at))
     if questions:
         load_questions(engine, site.client(FETCHED))
     return site

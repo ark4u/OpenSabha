@@ -38,6 +38,7 @@ from doge.bills import Bill, InCharge, Match, Names, describe, in_charge, merge,
 from doge.clock import IST, clock_from_env
 from doge.clock import today as today_in_india
 from doge.db import (
+    ATTENDANCE_SOURCES,
     BILLS,
     DEPUTY_SPEAKER,
     LEADER_OF_THE_OPPOSITION,
@@ -613,13 +614,26 @@ def _office_holders(kind: OfficeKind, fetched: Fetched[OfficeHolders]) -> list[_
     return offices
 
 
-def load_attendance(engine: Engine, client: SourceClient) -> int:
-    """Replace the 18th Lok Sabha's Attendance with each Sitting's attendance list, as the
-    Lok Sabha Secretariat publishes it, and return how many entries were loaded.
+# How far back each run reads the attendance lists again, in case the Secretariat completes
+# or corrects a register in the days after its Sitting.
+ATTENDANCE_LOOK_BACK = timedelta(days=14)
+# An older list is read again once it was last read this long ago, so that daily runs take
+# in a later correction too, within a week of it.
+ATTENDANCE_RECHECK = timedelta(days=7)
 
-    Every Sitting the sessions step loaded is read, and each entry is put down to the
+
+def load_attendance(engine: Engine, client: SourceClient, every_list: bool = False) -> int:
+    """Bring the 18th Lok Sabha's Attendance in line with each Sitting's attendance list, as
+    the Lok Sabha Secretariat publishes it, and return how many entries are then loaded.
+
+    The Sittings are those the sessions step loaded, and each entry is put down to the
     Member the members step loaded under its number, so run those two steps first, and
     the offices step to check the register against the Offices held.
+
+    A run leaves unread the lists that `_lists_to_keep` finds settled, and works from their
+    stored entries; with `every_list` it reads them all. The checks below always cover
+    every Sitting, except that entries put down to no Member are reported only from the
+    lists the run read. Only Sittings whose entries changed are written.
 
     A Member's time in the House runs from their first to their last Sitting in these
     lists. Where the lists, the Member list, the position histories and the Offices
@@ -630,9 +644,10 @@ def load_attendance(engine: Engine, client: SourceClient) -> int:
     sits, the day it gives for their leaving is stored as the day their seat fell vacant,
     where it gives one day; a Vacancy starts on it.
 
-    Every list is read and checked before anything is written, so one that cannot be
+    Every list the run reads is checked before anything is written, so one that cannot be
     trusted fails loudly and leaves the Attendance already loaded untouched.
     """
+    of_this_house = attendance.c.member_id.in_(select(member.c.id).where(member.c.lok_sabha == LOK_SABHA))
     with engine.connect() as connection:
         sittings = connection.execute(
             select(sitting.c.date, sitting.c.session).where(sitting.c.lok_sabha == LOK_SABHA).order_by(sitting.c.date)
@@ -641,45 +656,65 @@ def load_attendance(engine: Engine, client: SourceClient) -> int:
             select(member.c.id, member.c.mpsno, member.c.sitting).where(member.c.lok_sabha == LOK_SABHA)
         ).all()
         offices = held_offices(connection)
+        memberships: dict[int, list[int]] = {}
+        for row in members:
+            memberships.setdefault(row.mpsno, []).append(row.id)
+        # The Members an entry can be put down to: a Person with two Memberships has two, and
+        # the lists do not say which an entry is for.
+        placed = {ids[0]: mpsno for mpsno, ids in memberships.items() if len(ids) == 1}
+        stored: dict[date, dict[int, str]] = {}
+        for member_id, day, code in connection.execute(
+            select(attendance.c.member_id, attendance.c.date, attendance.c.code).where(of_this_house)
+        ):
+            stored.setdefault(day, {})[member_id] = code
+        kept = set() if every_list else _lists_to_keep(connection, today_in_india(client.clock), stored, placed)
     if not sittings:
         log.warning("No Sittings are loaded, so no Attendance is: run the sessions step first")
         return 0
-    lists = {row.date: client.attendance(row.session, row.date) for row in sittings}
+    lists = {row.date: client.attendance(row.session, row.date) for row in sittings if row.date not in kept}
+    log.info("Read the attendance lists of %d of %d Sittings", len(lists), len(sittings))
 
-    memberships: dict[int, list[int]] = {}
-    for row in members:
-        memberships.setdefault(row.mpsno, []).append(row.id)
-    sitting_now = {row.mpsno: row.sitting for row in members}
-    codes: dict[int, dict[date, AttendanceCode]] = {}
+    entries: dict[date, dict[int, str]] = {}
+    published: list[date] = []
     unplaced: dict[int, tuple[AttendanceEntry, date]] = {}
-    for day, fetched in lists.items():
-        if not fetched.value:
+    for day in (row.date for row in sittings):
+        if day not in lists:
+            entries[day] = {member_id: code for member_id, code in stored[day].items() if member_id in placed}
+            published.append(day)
+            continue
+        entries[day] = {}
+        if lists[day].value:
+            published.append(day)
+        else:
             log.warning("No attendance list is published for the Sitting of %s yet", day)
-        for entry in fetched.value:
-            if len(memberships.get(entry.mpsno, [])) == 1:
-                codes.setdefault(entry.mpsno, {})[day] = entry.code
+        for entry in lists[day].value:
+            if len(ids := memberships.get(entry.mpsno, [])) == 1:
+                entries[day][ids[0]] = entry.code.value
             else:
                 unplaced.setdefault(entry.mpsno, (entry, day))
     for entry, day in unplaced.values():
         _report_unplaced(entry, day, len(memberships.get(entry.mpsno, [])))
-    published = [day for day, fetched in lists.items() if fetched.value]
+    sitting_now = {row.mpsno: row.sitting for row in members}
+    codes: dict[int, dict[date, AttendanceCode]] = {}
+    for day, by_member in entries.items():
+        for member_id, code in by_member.items():
+            codes.setdefault(placed[member_id], {})[day] = AttendanceCode(code)
     vacated = _check_times(client, codes, published, sitting_now)
     _check_offices(codes, offices)
 
-    rows = [
-        (memberships[mpsno][0], day, code.value)
-        for mpsno, days in codes.items()
-        for day, code in days.items()
-    ]
+    # A date that is no longer a Sitting has entries stored and none now, so they are removed.
+    changed = sorted(day for day in stored.keys() | entries.keys() if stored.get(day, {}) != entries.get(day, {}))
     with engine.begin() as connection:
-        connection.execute(
-            delete(attendance).where(
-                attendance.c.member_id.in_(select(member.c.id).where(member.c.lok_sabha == LOK_SABHA))
+        if changed:
+            connection.execute(delete(attendance).where(attendance.c.date.in_(changed), of_this_house))
+            # A first load adds some 85,000 entries, one per Member and Sitting.
+            _copy(
+                connection,
+                (attendance.c.member_id, attendance.c.date, attendance.c.code),
+                ((member_id, day, code) for day in changed for member_id, code in entries.get(day, {}).items()),
             )
-        )
-        # There are some 85,000 entries, one per Member and Sitting.
-        _copy(connection, (attendance.c.member_id, attendance.c.date, attendance.c.code), rows)
-        _record_sources(connection, {attendance_source(day): fetched for day, fetched in lists.items()})
+        if lists:
+            _record_sources(connection, {attendance_source(day): fetched for day, fetched in lists.items()})
         connection.execute(
             update(member).where(member.c.lok_sabha == LOK_SABHA).values(vacated_on=None, vacated_fetched_at=None)
         )
@@ -689,7 +724,44 @@ def load_attendance(engine: Engine, client: SourceClient) -> int:
                 .where(member.c.id == memberships[mpsno][0])
                 .values(vacated_on=day.value, vacated_fetched_at=day.fetched_at)
             )
-    return len(rows)
+    return sum(map(len, entries.values()))
+
+
+def _lists_to_keep(
+    connection: Connection, today: date, stored: Mapping[date, Mapping[int, str]], placed: Iterable[int]
+) -> set[date]:
+    """The Sittings whose attendance lists a run on `today` need not read again: those with
+    entries stored, from before the ATTENDANCE_LOOK_BACK, and last read within the
+    ATTENDANCE_RECHECK. A list with no entries, not yet published, is always read.
+
+    A Member may have been loaded after the lists that name them, which then left their
+    entries out. So while a Member has no entries at all, the lists last read by the day
+    the Member was first loaded are read again too. `placed` is the Members, by id, that an
+    entry can be put down to."""
+    read_on = {
+        source: fetched_at.astimezone(IST).date()
+        for source, fetched_at in connection.execute(
+            select(record_source.c.record_type, record_source.c.fetched_at).where(
+                record_source.c.record_type.startswith(ATTENDANCE_SOURCES)
+            )
+        )
+    }
+    without_entries = set(placed).difference(*stored.values())
+    # A Member's first Party snapshot is of the day they were first loaded.
+    first_loaded = connection.execute(
+        select(func.min(party_snapshot.c.date))
+        .where(party_snapshot.c.member_id.in_(without_entries))
+        .group_by(party_snapshot.c.member_id)
+    ).scalars()
+    newest = max(first_loaded, default=date.min)
+    return {
+        day
+        for day in stored
+        if day < today - ATTENDANCE_LOOK_BACK
+        and (read := read_on.get(attendance_source(day))) is not None
+        and today - read < ATTENDANCE_RECHECK
+        and read > newest
+    }
 
 
 def _report_unplaced(entry: AttendanceEntry, day: date, memberships: int) -> None:
@@ -1657,9 +1729,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         action="store_true",
         help="load nothing unless today (IST) is a Sitting day by the loaded calendar",
     )
+    parser.add_argument(
+        "--all-attendance",
+        action="store_true",
+        help="in the attendance step, read every Sitting's list again, however recently it was read",
+    )
     args = parser.parse_args(argv)
     if unknown := [step for step in args.steps if step not in STEPS]:
         parser.error(f"no such step: {', '.join(unknown)}")
+    if args.all_attendance and "attendance" not in (args.steps or STEPS):
+        parser.error("--all-attendance needs the attendance step")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
     engine = make_engine(os.environ["DATABASE_URL"])
@@ -1683,7 +1762,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         load, what = STEPS[step]
         if step == "sessions":
             calendar = None  # This step replaces the calendar read above.
-        count = load_papers(engine, client, calendar) if step == "papers" else load(engine, client)
+        if step == "papers":
+            count = load_papers(engine, client, calendar)
+        elif step == "attendance":
+            count = load_attendance(engine, client, every_list=args.all_attendance)
+        else:
+            count = load(engine, client)
         print(f"Loaded {count} {what}.")
 
 
