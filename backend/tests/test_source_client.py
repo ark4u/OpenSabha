@@ -35,7 +35,11 @@ def test_requests_go_one_at_a_time_with_a_wait_between_and_every_answer_is_archi
     photo = saved("photo-5814-stand-in.json")
     recorder = Recorder(ReplayTransport([members, vacant, photo]))
     client = SourceClient(
-        recorder, recorder, at("2026-12-18 10:17"), sleep=lambda seconds: recorder.events.append(f"wait {seconds}s")
+        recorder,
+        recorder,
+        at("2026-12-18 10:17"),
+        sleep=lambda seconds: recorder.events.append(f"wait {seconds}s"),
+        monotonic=lambda: 0.0,
     )
 
     client.members()
