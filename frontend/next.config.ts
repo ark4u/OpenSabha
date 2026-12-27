@@ -6,6 +6,7 @@ const nextConfig: NextConfig = {
   poweredByHeader: false,
   // Pure-HTML Route Handlers read globals.css once at startup to inline it without drift.
   outputFileTracingIncludes: {
+    "/": ["./src/app/globals.css"],
     "/bills": ["./src/app/globals.css"],
   },
 };
