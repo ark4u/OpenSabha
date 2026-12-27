@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { connection } from "next/server";
 import { getMessages } from "@/lib/messages";
 import { ReportErrorLink } from "./ReportErrorLink";
 import "./globals.css";
@@ -12,10 +11,8 @@ export const metadata: Metadata = {
   description: m.site.description,
 };
 
-export default async function RootLayout({ children }: LayoutProps<"/">) {
-  // Read SITE_URL when the page is requested, not when it is built.
-  await connection();
-  const siteUrl = process.env.SITE_URL ?? "http://localhost:3000";
+// Nothing here may need the request: the "Not found" page is static only while its layout is.
+export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="en">
       <body>
@@ -38,7 +35,6 @@ export default async function RootLayout({ children }: LayoutProps<"/">) {
           <p>{m.footer.credit}</p>
           <p>
             <ReportErrorLink
-              siteUrl={siteUrl}
               label={m.footer.reportError}
               issueTitle={m.footer.issueTitle}
               issueBody={m.footer.issueBody}
