@@ -4,7 +4,7 @@
 name: doge
 
 # Checks run every second until a service first answers, so `up --wait` returns promptly,
-# then every 30 seconds: each one starts a process, and the web one renders the home page.
+# then every 30 seconds: each one starts a process.
 x-check-timing: &check-timing
   start_period: 60s
   start_interval: 1s
@@ -60,7 +60,7 @@ services:
     ports:
       - "127.0.0.1:${WEB_PORT:-3000}:3000"
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/health"]
       <<: *check-timing
 
 volumes:
