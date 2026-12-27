@@ -13,8 +13,26 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
-from sqlalchemy import ColumnElement, Connection, Engine, Select, Subquery, and_, case, exists, func, or_, select
-from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy import (
+    ARRAY,
+    ColumnElement,
+    Connection,
+    Date,
+    Engine,
+    FromClause,
+    Integer,
+    Select,
+    and_,
+    any_,
+    bindparam,
+    case,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+)
 
 from doge import LOK_SABHA
 from doge.bills import Stage, text_as_introduced
@@ -987,7 +1005,9 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
     @app.get("/states/{slug}")
     def get_state(slug: str) -> State:
         with engine.connect() as connection:
-            constituencies = [c for c in _constituencies(connection) if c.state_slug == slug]
+            states = connection.execute(select(constituency.c.state).distinct()).scalars()
+            named = [state for state in states if slugify(state) == slug]
+            constituencies = _constituencies(connection, constituency.c.state.in_(named)) if named else []
             sources = _list_sources(connection)
         if not constituencies:
             raise HTTPException(404, "No such state")
@@ -1018,8 +1038,8 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
                 )
                 .join(person, person.c.mpsno == member.c.mpsno)
                 .join(constituency, constituency.c.id == member.c.constituency_id)
-                .join(latest, latest.c.member_id == member.c.id)
-                .join(first, first.c.member_id == member.c.id)
+                .join(latest, true())
+                .join(first, true())
                 .outerjoin(photo, photo.c.url == person.c.photo_url)
                 .where(member.c.slug == slug, member.c.lok_sabha == LOK_SABHA)
             ).first()
@@ -1100,11 +1120,11 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
                     latest.c.short_name,
                 )
                 .join(person, person.c.mpsno == member.c.mpsno)
-                .outerjoin(latest, latest.c.member_id == member.c.id)
+                .outerjoin(latest, true())
                 .where(member.c.constituency_id == found.id, member.c.lok_sabha == LOK_SABHA)
             ).all()
             figures = _attendance_figures(connection)
-            published = _published_sittings(connection)
+            published = _published_sittings(connection, figures.values())
             sources = _list_sources(connection)
             data_up_to, attendance_source = _attendance_source(connection)
         members = sorted(
@@ -1404,9 +1424,9 @@ def _sitting_periods(connection: Connection, session: int | None = None) -> Sequ
 
 
 
-def _constituencies(connection: Connection) -> list[ConstituencyWithMember]:
-    """Every Constituency with its sitting Member, or none while it is vacant, in order
-    of state and then Constituency."""
+def _constituencies(connection: Connection, where: ColumnElement[bool] = true()) -> list[ConstituencyWithMember]:
+    """Every Constituency, or those that `where` picks, with its sitting Member, or none
+    while it is vacant, in order of state and then Constituency."""
     latest = _latest_party()
     rows = connection.execute(
         select(
@@ -1426,7 +1446,8 @@ def _constituencies(connection: Connection) -> list[ConstituencyWithMember]:
             ),
         )
         .outerjoin(person, person.c.mpsno == member.c.mpsno)
-        .outerjoin(latest, latest.c.member_id == member.c.id)
+        .outerjoin(latest, true())
+        .where(where)
         .order_by(constituency.c.state, constituency.c.name)
     ).all()
     return [
@@ -1451,23 +1472,28 @@ def _constituency_slug(name: str, state: str) -> str:
     return slugify(f"{name} {state}")
 
 
-def _latest_party() -> Subquery:
-    """Each Member's latest Party snapshot, with the Party's names."""
+def _latest_party() -> FromClause:
+    """The latest Party snapshot of the Member in the same row, with the Party's names. It
+    is looked up for each Member of the query, so only theirs are read, not every snapshot."""
     return (
-        select(party_snapshot.c.member_id, party_snapshot.c.date, party.c.name.label("party"), party.c.short_name)
+        select(party_snapshot.c.date, party.c.name.label("party"), party.c.short_name)
         .join(party, party.c.id == party_snapshot.c.party_id)
-        .ext(distinct_on(party_snapshot.c.member_id))
-        .order_by(party_snapshot.c.member_id, party_snapshot.c.date.desc())
-        .subquery()
+        .where(party_snapshot.c.member_id == member.c.id)
+        .order_by(party_snapshot.c.date.desc())
+        .limit(1)
+        .lateral()
     )
 
 
-def _first_snapshot() -> Subquery:
-    """The date of each Member's first Party snapshot: their Party history starts there."""
+def _first_snapshot() -> FromClause:
+    """The date of the first Party snapshot of the Member in the same row: their Party
+    history starts there."""
     return (
-        select(party_snapshot.c.member_id, func.min(party_snapshot.c.date).label("date"))
-        .group_by(party_snapshot.c.member_id)
-        .subquery()
+        select(party_snapshot.c.date)
+        .where(party_snapshot.c.member_id == member.c.id)
+        .order_by(party_snapshot.c.date)
+        .limit(1)
+        .lateral()
     )
 
 
@@ -1529,6 +1555,8 @@ def _offices(connection: Connection, person_id: int) -> list[Office]:
 
 def _office_ministries(connection: Connection, office_ids: list[int]) -> dict[int, list[MinistryBrief]]:
     found: dict[int, list[MinistryBrief]] = {}
+    if not office_ids:
+        return found
     for row in connection.execute(
         select(office_ministry.c.office_id, ministry.c.slug, ministry.c.name)
         .join(ministry, ministry.c.id == office_ministry.c.ministry_id)
@@ -1704,6 +1732,10 @@ def _in_this_house[Q: Select[*tuple[Any, ...]]](query: Q) -> Q:
     return query.join(member, member.c.id == attendance.c.member_id).where(member.c.lok_sabha == LOK_SABHA)
 
 
+# The same, as a condition: it lets a query that needs only the next date in the index stop there.
+_BY_THIS_HOUSE = exists().where(member.c.id == attendance.c.member_id, member.c.lok_sabha == LOK_SABHA)
+
+
 @dataclass(frozen=True)
 class _Counted:
     """A Member's Attendance, counted from their codes, and the time in the House it is
@@ -1782,15 +1814,32 @@ def _matching(offices: list[Office], held: HeldOffice) -> Office | None:
     )
 
 
-def _published_sittings(connection: Connection) -> list[dt.date]:
-    """The Sittings whose attendance lists are loaded, in date order."""
-    return list(connection.execute(_in_this_house(select(attendance.c.date).distinct()).order_by(attendance.c.date)).scalars())
+def _published_sittings(connection: Connection, figures: Collection[_Counted]) -> list[dt.date]:
+    """The Sittings whose attendance lists are loaded, in date order, given every Member's
+    figures. Each is found from the one before in the index of dates, so not every entry is
+    read; the Members' times in the House bound the search, as another Lok Sabha's entries
+    before or after them would all be passed over one by one."""
+    if not figures:
+        return []
+    first, last = min(f.time.first_sitting for f in figures), max(f.time.last_sitting for f in figures)
+    found = select(literal(first, Date).label("date")).cte("found", recursive=True)
+    following = (
+        select(attendance.c.date)
+        .where(attendance.c.date > found.c.date, attendance.c.date <= last, _BY_THIS_HOUSE)
+        .order_by(attendance.c.date)
+        .limit(1)
+        .scalar_subquery()
+    )
+    found = found.union_all(select(following).where(found.c.date < last))
+    return list(connection.execute(select(found.c.date).where(found.c.date.is_not(None)).order_by(found.c.date)).scalars())
 
 
 def _attendance_source(connection: Connection) -> tuple[dt.date | None, Source | None]:
     """The latest Sitting whose attendance list is loaded ("data up to"), and sansad.in's
     attendance page as the lists were fetched, as of the earliest fetch."""
-    data_up_to = connection.execute(_in_this_house(select(func.max(attendance.c.date)))).scalar_one()
+    data_up_to = connection.execute(
+        select(attendance.c.date).where(_BY_THIS_HOUSE).order_by(attendance.c.date.desc()).limit(1)
+    ).scalar_one_or_none()
     fetched_at = connection.execute(
         select(func.min(record_source.c.fetched_at)).where(record_source.c.record_type.startswith(ATTENDANCE_SOURCES))
     ).scalar_one()
@@ -1918,7 +1967,6 @@ def _question_briefs(
 ) -> list[QuestionBrief]:
     """The 18th Lok Sabha's Questions that `where` picks, in `order`, each with its Ministry
     and its askers by name."""
-    picked = and_(question.c.lok_sabha == LOK_SABHA, where)
     rows = connection.execute(
         select(
             question.c.id,
@@ -1933,15 +1981,19 @@ def _question_briefs(
             ministry.c.name.label("ministry_name"),
         )
         .outerjoin(ministry, ministry.c.id == question.c.ministry_id)
-        .where(picked)
+        .where(question.c.lok_sabha == LOK_SABHA, where)
         .order_by(*order, question.c.id)
     ).all()
+    if not rows:
+        return []
+    # One array parameter: a list of Questions can be longer than a statement's parameters.
+    listed = bindparam("listed", [row.id for row in rows], ARRAY(Integer))
     askers: dict[int, list[AskerBrief]] = {}
     for asker in connection.execute(
         select(question_asker.c.question_id, member.c.slug, person.c.name)
         .join(member, member.c.id == question_asker.c.member_id)
         .join(person, person.c.mpsno == member.c.mpsno)
-        .where(question_asker.c.question_id.in_(select(question.c.id).where(picked)))
+        .where(question_asker.c.question_id == any_(listed))
         .order_by(question_asker.c.question_id, person.c.name)
     ):
         askers.setdefault(asker.question_id, []).append(AskerBrief(slug=asker.slug, name=asker.name))

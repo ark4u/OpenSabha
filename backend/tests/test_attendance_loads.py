@@ -6,11 +6,13 @@ them edited in the test."""
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, insert, select
 
+from doge.db import attendance, member, party_snapshot
 from doge.loader import load_attendance
 from doge.sansad import SavedResponse, ShapeChanged
 from tests.conftest import FETCHED, at, recorded, saved_attendance, saved_offices
@@ -166,3 +168,24 @@ def test_an_answer_that_cannot_be_trusted_fails_loudly_and_keeps_the_attendance_
         load_attendance(engine, site.client(at("2026-12-19 06:00")))
 
     assert site.get(DHARMAPURI, FETCHED) == before
+
+
+def test_another_lok_sabha_s_entries_change_no_page_of_this_one(engine: Engine) -> None:
+    site = recorded(engine)
+    # Wayanad began vacant and Basirhat fell vacant: their pages count the published Sittings.
+    paths = [DHARMAPURI, "/constituencies/wayanad-keralam", "/constituencies/basirhat-west-bengal", "/states/keralam"]
+    before = [site.get(path, FETCHED) for path in paths]
+
+    # Mani A sat in the 17th too, by entries before, between and after the 18th's Sittings.
+    with engine.begin() as connection:
+        now = connection.execute(select(member).where(member.c.mpsno == MANI_A)).one()._asdict()
+        del now["id"]
+        other = connection.execute(
+            insert(member).values(now | {"lok_sabha": 17, "slug": "other"}).returning(member.c.id)
+        ).scalar_one()
+        party = connection.execute(select(party_snapshot.c.party_id).limit(1)).scalar_one()
+        for day in (date(2019, 6, 17), date(2024, 7, 6), date(2024, 9, 28), date(2026, 12, 17)):
+            connection.execute(insert(attendance).values(member_id=other, date=day, code="S"))
+            connection.execute(insert(party_snapshot).values(member_id=other, date=day, party_id=party))
+
+    assert [site.get(path, FETCHED) for path in paths] == before
