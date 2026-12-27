@@ -326,6 +326,9 @@
     "notLoaded": "Their Questions have not been loaded yet.",
     "all": "All {questions} they are named on",
     "with": "with {names}",
+    "others": {
+      "other": "{count} others"
+    },
     "sittingTitle": "Questions",
     "answered": "{questions} answered: {split}.",
     "sittingNone": "No Questions were answered at this Sitting.",

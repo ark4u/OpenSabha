@@ -95,3 +95,38 @@ test("An MP's Questions, a joint Question they asked, its Ministry, and a Minist
       .locator(".headline"),
   ).toHaveText("No answers to Questions from their time in the House, 30 Nov – 3 Dec 2026, are published yet.");
 });
+
+test.describe("without JavaScript", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("A list shortens a long line of askers, linking to the page that names them all", async ({ page }) => {
+    // A few askers are all named.
+    await page.goto("/members/5814-dharmapuri-tamil-nadu");
+    await page.locator("summary", { hasText: "All 127 Questions they are named on" }).click();
+    await expect(
+      page.getByRole("listitem").filter({ hasText: "Denial of Prescribed Medicines to CGHS Beneficiaries" }),
+    ).toContainText("with C N Annadurai, Navaskani K and Selvam G");
+
+    // Of 46, on a Member's own list, that Member is one of the three named.
+    await page.goto("/members/5694-ahmedabad-west-gujarat");
+    await page.locator("summary", { hasText: "All 267 Questions they are named on" }).click();
+    const own = page.getByRole("listitem").filter({ hasText: "Beti Bachao Beti Padhao Scheme" });
+    await expect(own).toContainText("with Alok Sharma, Amar Sharadrao Kale and 43 others");
+    await expect(own.getByRole("link", { name: "43 others", exact: true })).toHaveAttribute(
+      "href",
+      "/questions/8-unstarred-2086",
+    );
+
+    // At a Sitting, a Question of 20 askers names three and counts the other 17.
+    await page.goto("/sittings/2026-08-12");
+    await page.locator("summary", { hasText: "Unstarred · 230" }).click();
+    const many = page
+      .getByRole("listitem")
+      .filter({ hasText: "Millet Procurement and Distribution under the Public Distribution System" });
+    await expect(many).toContainText("Bhartruhari Mahtab, Bhojraj Nag, Bidyut Baran Mahato and 17 others");
+    await many.getByRole("link", { name: "17 others", exact: true }).click();
+
+    await expect(page).toHaveURL(/\/questions\/8-unstarred-3926$/);
+    await expect(page.locator("dd").first().getByRole("link")).toHaveCount(20);
+  });
+});
