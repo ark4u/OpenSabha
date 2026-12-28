@@ -3,10 +3,11 @@ a figure is measured over, and the House average beside it."""
 
 from __future__ import annotations
 
-from datetime import date
+import random
+from datetime import date, timedelta
 
 from doge.offices import MinisterLevel, OfficeKind
-from doge.record import HeldOffice, NotApplicable, house_average, measure_over
+from doge.record import HeldOffice, Measured, NotApplicable, house_average, measure_over
 
 SITTINGS = [date(2024, 6, 24), date(2024, 7, 22), date(2025, 2, 3), date(2025, 7, 21), date(2025, 12, 1)]
 MINISTER_SINCE_2025 = HeldOffice(OfficeKind.MINISTER, MinisterLevel.MINISTER_OF_STATE, date(2025, 1, 15), None)
@@ -55,3 +56,66 @@ def test_a_figure_that_never_applies_is_left_out_of_the_house_average() -> None:
     # Not zero: the Prime Minister's figure is "not applicable", so the average is of the others.
     assert house_average([0.5, None, 1.0]) == 0.75
     assert house_average([None, None]) is None
+
+
+def test_measure_over_matches_reference_on_overlaps_open_ends_and_unsorted_inputs() -> None:
+    def reference(
+        sittings: list[date], offices: list[HeldOffice], not_while: set[OfficeKind]
+    ) -> Measured:
+        excluding = sorted((o for o in offices if o.kind in not_while), key=lambda o: (o.first_date, o.kind))
+        applies: list[date] = []
+        left_out: dict[HeldOffice, list[date]] = {}
+        for day in sorted(set(sittings)):
+            office = next((o for o in excluding if o.covers(day)), None)
+            if office is None:
+                applies.append(day)
+            else:
+                left_out.setdefault(office, []).append(day)
+        return Measured(
+            tuple(applies), tuple(NotApplicable(office, tuple(days)) for office, days in left_out.items())
+        )
+
+    base = date(2024, 6, 1)
+    # Hand-crafted edge cases: adjacent boundaries, nested/overlapping intervals, same-day ties,
+    # an open-ended office before and after closed ones, and an inverted interval.
+    crafted_sittings = [base + timedelta(days=d) for d in (12, 0, 5, 5, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 20)]
+    crafted_offices = [
+        HeldOffice(OfficeKind.SPEAKER, None, base + timedelta(days=5), base + timedelta(days=7)),
+        HeldOffice(OfficeKind.MINISTER, MinisterLevel.CABINET_MINISTER, base + timedelta(days=2), base + timedelta(days=6)),
+        HeldOffice(OfficeKind.MINISTER, MinisterLevel.MINISTER_OF_STATE, base + timedelta(days=2), base + timedelta(days=4)),
+        HeldOffice(OfficeKind.MINISTER, MinisterLevel.PRIME_MINISTER, base + timedelta(days=10), None),
+        HeldOffice(OfficeKind.SPEAKER, None, base + timedelta(days=8), base + timedelta(days=10)),
+        HeldOffice(OfficeKind.MINISTER, MinisterLevel.CABINET_MINISTER, base + timedelta(days=6), base + timedelta(days=2)),
+        HeldOffice(OfficeKind.DEPUTY_SPEAKER, None, base + timedelta(days=1), None),
+    ]
+    all_kinds = set(OfficeKind)
+    assert measure_over(crafted_sittings, crafted_offices, {OfficeKind.MINISTER, OfficeKind.SPEAKER}) == reference(
+        crafted_sittings, crafted_offices, {OfficeKind.MINISTER, OfficeKind.SPEAKER}
+    )
+    assert measure_over(crafted_sittings, crafted_offices, all_kinds) == reference(
+        crafted_sittings, crafted_offices, all_kinds
+    )
+    assert measure_over([], crafted_offices, all_kinds) == Measured((), ())
+    assert measure_over(crafted_sittings, [], all_kinds) == Measured(tuple(sorted(set(crafted_sittings))), ())
+
+    # Randomized parity across 200 trials with unsorted inputs, duplicates, overlaps, and open ends.
+    rng = random.Random(0)
+    kinds = list(OfficeKind)
+    levels = [None, *MinisterLevel]
+    for _ in range(200):
+        n_sittings = rng.randint(0, 40)
+        n_offices = rng.randint(0, 20)
+        sittings = [base + timedelta(days=rng.randint(0, 30)) for _ in range(n_sittings)]
+        offices = []
+        for _ in range(n_offices):
+            first = base + timedelta(days=rng.randint(0, 30))
+            mode = rng.random()
+            if mode < 0.25:
+                last: date | None = None
+            elif mode < 0.35:
+                last = first - timedelta(days=rng.randint(1, 5))
+            else:
+                last = first + timedelta(days=rng.randint(0, 15))
+            offices.append(HeldOffice(rng.choice(kinds), rng.choice(levels), first, last))
+        not_while = {k for k in kinds if rng.random() < 0.6}
+        assert measure_over(sittings, offices, not_while) == reference(sittings, offices, not_while)
