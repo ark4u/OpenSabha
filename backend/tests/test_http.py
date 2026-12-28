@@ -123,3 +123,27 @@ def test_a_missing_photo_is_404_whatever_the_client_has(client: TestClient) -> N
     response = client.get("/people/4022/photo", headers={"If-None-Match": "*"})
     assert response.status_code == 404
     assert "etag" not in response.headers
+
+
+def test_head_photo_matches_get_headers_with_empty_body_and_supports_304(client: TestClient) -> None:
+    full = client.get(PHOTO_PATH)
+    head = client.head(PHOTO_PATH, headers={"Accept-Encoding": "gzip"})
+
+    assert head.status_code == 200
+    assert head.content == b""
+    assert head.headers["etag"] == full.headers["etag"]
+    assert head.headers["cache-control"] == full.headers["cache-control"] == "public, max-age=86400"
+    assert head.headers["content-type"] == full.headers["content-type"]
+    assert head.headers["content-length"] == full.headers["content-length"] == str(len(full.content))
+    assert "content-encoding" not in head.headers
+
+    not_modified = client.head(PHOTO_PATH, headers={"If-None-Match": full.headers["etag"]})
+    assert not_modified.status_code == 304
+    assert not_modified.content == b""
+    assert not_modified.headers["etag"] == full.headers["etag"]
+    assert not_modified.headers["cache-control"] == "public, max-age=86400"
+
+    missing = client.head("/people/4022/photo")
+    assert missing.status_code == 404
+    assert missing.content == b""
+    assert "etag" not in missing.headers
