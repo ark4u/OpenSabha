@@ -22,6 +22,7 @@ down to the Office held on it.
 
 from __future__ import annotations
 
+import heapq
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
@@ -101,15 +102,36 @@ def measure_over(
     """Splits a Member's Sittings into those a figure applies to and those it does not,
     because on them the Member held an Office of a kind in `not_while`. A Sitting
     covered by more than one such Office is put down to the one held first."""
-    excluding = sorted((o for o in offices if o.kind in not_while), key=lambda o: (o.first_date, o.kind))
+    excluding = sorted(
+        (o for o in offices if o.kind in not_while and (o.last_date is None or o.last_date >= o.first_date)),
+        key=lambda o: (o.first_date, o.kind),
+    )
+    ordered_days = sorted(set(sittings))
+    if not excluding:
+        return Measured(tuple(ordered_days), ())
     applies: list[date] = []
     left_out: dict[HeldOffice, list[date]] = {}
-    for day in sorted(set(sittings)):
-        office = next((o for o in excluding if o.covers(day)), None)
-        if office is None:
-            applies.append(day)
+    # Min-heap of indices into `excluding` started on or before `day`, so active[0] is the one held first.
+    active: list[int] = []
+    next_office = 0
+    num_offices = len(excluding)
+    for day in ordered_days:
+        while next_office < num_offices and excluding[next_office].first_date <= day:
+            office = excluding[next_office]
+            if office.last_date is None:
+                heapq.heappush(active, next_office)
+                # Later offices started no earlier and have higher indices, so this one always wins once active.
+                next_office = num_offices
+                break
+            if office.last_date >= day:
+                heapq.heappush(active, next_office)
+            next_office += 1
+        while active and (last := excluding[active[0]].last_date) is not None and last < day:
+            heapq.heappop(active)
+        if active:
+            left_out.setdefault(excluding[active[0]], []).append(day)
         else:
-            left_out.setdefault(office, []).append(day)
+            applies.append(day)
     return Measured(
         tuple(applies), tuple(NotApplicable(office, tuple(days)) for office, days in left_out.items())
     )

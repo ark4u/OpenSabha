@@ -16,7 +16,7 @@ from doge.api import create_app
 from doge.clock import FixedClock
 from doge.db import office
 from doge.loader import load_members, load_offices, load_photos
-from doge.offices import OfficeKind
+from doge.offices import Appointment, MinisterLevel, Ministry, OfficeKind, Period, appointments, ministerial_offices
 from doge.record import held_offices, measure_over
 from doge.sansad import SavedResponse, ShapeChanged
 from tests.conftest import (
@@ -404,3 +404,57 @@ def test_an_answer_that_cannot_be_trusted_leaves_the_offices_loaded(engine: Engi
     with pytest.raises(ShapeChanged, match="names no Prime Minister"):
         load_offices(engine, site.client(at("2026-12-19 06:00")))
     assert site.get(LUCKNOW, FETCHED)["offices"] == before
+
+
+def test_ministerial_offices_deduplicates_preserving_first_seen_order() -> None:
+    history = [
+        ("09-Jun-2024 - 31-Dec-2024", "Union Minister of Defence"),
+        ("01-Jan-2025 - ", "Union Minister of Home Affairs"),
+        ("09-Jun-2024 - 31-Dec-2024", "Union Minister of Defence"),
+        ("09-Jun-2024 - 31-Dec-2024", "Union Minister of Finance"),
+        ("01-Jan-2025 - ", "Union Minister of Home Affairs"),
+    ]
+
+    read = ministerial_offices(history, date(2024, 6, 24))
+
+    assert read.doubts == []
+    assert read.offices == [
+        ministerial_offices(history[:1], date(2024, 6, 24)).offices[0],
+        ministerial_offices(history[1:2], date(2024, 6, 24)).offices[0],
+        ministerial_offices(history[3:4], date(2024, 6, 24)).offices[0],
+    ]
+    assert [o.period for o in read.offices] == [
+        Period(date(2024, 6, 9), date(2024, 12, 31)),
+        Period(date(2025, 1, 1), None),
+        Period(date(2024, 6, 9), date(2024, 12, 31)),
+    ]
+
+
+def test_appointments_deduplicates_ministries_by_slug_preserving_order() -> None:
+    position = (
+        "Prime Minister of India and also in-charge of: Ministry of Personnel, Public Grievances and Pensions; "
+        "Department of Space; Ministry of personnel, public grievances and pensions; "
+        "Department of Atomic Energy; Department of Space; "
+        "and Minister of State in the Ministry of Defence; "
+        "and Minister of State in the Ministry of Finance; "
+        "and Minister of State in the Ministry of defence"
+    )
+
+    assert appointments(position) == [
+        Appointment(
+            MinisterLevel.PRIME_MINISTER,
+            (
+                Ministry("personnel-public-grievances-and-pensions", "Ministry of Personnel, Public Grievances and Pensions"),
+                Ministry("department-of-space", "Department of Space"),
+                Ministry("department-of-atomic-energy", "Department of Atomic Energy"),
+            ),
+        ),
+        Appointment(
+            MinisterLevel.MINISTER_OF_STATE,
+            (
+                Ministry("defence", "Ministry of Defence"),
+                Ministry("finance", "Ministry of Finance"),
+            ),
+        ),
+    ]
+    assert appointments("Prime Minister of India") == [Appointment(MinisterLevel.PRIME_MINISTER, ())]

@@ -99,6 +99,7 @@ def ministerial_offices(
     terms: an Office left open that began before one of them was over by then."""
     starts = sorted(set(terms))
     offices: list[MinisterialOffice] = []
+    seen: set[MinisterialOffice] = set()
     doubts: list[Doubt] = []
     for period_text, position in history:
         found = appointments(position)
@@ -119,7 +120,9 @@ def ministerial_offices(
                 doubts.append(Doubt(period_text, position, "it is left open, but a later Prime Minister's term began"))
             else:
                 for appointment in found:
-                    if (office := MinisterialOffice(span.period, appointment)) not in offices:
+                    office = MinisterialOffice(span.period, appointment)
+                    if office not in seen:
+                        seen.add(office)
                         offices.append(office)
     return Read(offices, doubts)
 
@@ -185,7 +188,7 @@ def appointments(position: str) -> list[Appointment]:
     "also in-charge of" list gives Ministries and departments at the Prime Minister's
     level; its other items ("All important policy issues") are not Ministries."""
     text = " ".join(re.sub(r"<[^>]+>", " ", position).replace("’", "'").split()).strip(" .")
-    found: dict[MinisterLevel, list[Ministry]] = {}
+    found: dict[MinisterLevel, dict[str, Ministry]] = {}
     in_charge = False
     for clause in _APPOINTMENTS.split(text):
         clause = re.sub(r"^and\s+", "", clause.strip(" .:,"), flags=re.I)
@@ -194,17 +197,17 @@ def appointments(position: str) -> list[Appointment]:
             continue
         if match := _PRIME_MINISTER.fullmatch(lower):
             in_charge = match.group(1) is not None
-            _add(found.setdefault(MinisterLevel.PRIME_MINISTER, []), _ministry(clause[match.start(1) :] if in_charge else ""))
+            _add(found.setdefault(MinisterLevel.PRIME_MINISTER, {}), _ministry(clause[match.start(1) :] if in_charge else ""))
             continue
         for pattern, level in _LEVELS:
             if match := pattern.fullmatch(lower):
-                _add(found.setdefault(level, []), _ministry(clause[match.start(1) :], bare_is_ministry=True))
+                _add(found.setdefault(level, {}), _ministry(clause[match.start(1) :], bare_is_ministry=True))
                 in_charge = False
                 break
         else:
             if in_charge:
                 _add(found[MinisterLevel.PRIME_MINISTER], _ministry(clause))
-    return [Appointment(level, tuple(ministries)) for level, ministries in found.items()]
+    return [Appointment(level, tuple(ministries.values())) for level, ministries in found.items()]
 
 
 def _ministry(unit: str, bare_is_ministry: bool = False) -> Ministry | None:
@@ -232,9 +235,9 @@ def ministry_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text)
 
 
-def _add(ministries: list[Ministry], ministry: Ministry | None) -> None:
-    if ministry and ministry.slug not in {m.slug for m in ministries}:
-        ministries.append(ministry)
+def _add(ministries: dict[str, Ministry], ministry: Ministry | None) -> None:
+    if ministry is not None:
+        ministries.setdefault(ministry.slug, ministry)
 
 
 # --- Periods ---------------------------------------------------------------------
