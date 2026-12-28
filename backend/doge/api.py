@@ -1274,6 +1274,30 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
             return Response(status_code=304, headers=headers)
         return Response(content=row.content, media_type=row.media_type, headers=headers)
 
+    @app.head("/people/{slug}/photo")
+    def head_photo(slug: str, if_none_match: Annotated[list[str] | None, Header()] = None) -> Response:
+        with engine.connect() as connection:
+            row = connection.execute(
+                select(
+                    photo.c.media_type,
+                    func.octet_length(photo.c.content).label("content_length"),
+                    func.left(func.encode(func.sha256(photo.c.content), "hex"), 32).label("digest"),
+                )
+                .join(person, person.c.photo_url == photo.c.url)
+                .where(_person_named(slug))
+            ).first()
+        if row is None:
+            raise HTTPException(404, "No photo")
+        etag = f'"{row.digest}"'
+        headers = {"ETag": etag, "Cache-Control": "public, max-age=86400"}
+        if _names_etag(if_none_match or [], etag):
+            return Response(status_code=304, headers=headers)
+        return Response(
+            content=b"",
+            media_type=row.media_type,
+            headers={**headers, "Content-Length": str(row.content_length)},
+        )
+
     @app.get("/ministries")
     def get_ministries() -> Ministries:
         day = today(clock)
@@ -1708,11 +1732,24 @@ def _bill_brief(row: Any) -> BillBrief:
     )
 
 
+_BILL_BRIEF_COLUMNS = (
+    bill.c.slug,
+    bill.c.house,
+    bill.c.number,
+    bill.c.year,
+    bill.c.title,
+    bill.c.kind,
+    bill.c.status,
+    bill.c.introduced_date,
+)
+
+
 def _bill_briefs(
     connection: Connection, *where: ColumnElement[bool], order: Sequence[Any] = (bill.c.introduced_date.desc(), bill.c.id)
 ) -> list[BillBrief]:
     """The Bills that meet every condition, newest first unless `order` says otherwise."""
-    return [_bill_brief(row) for row in connection.execute(select(bill).where(*where).order_by(*order))]
+    rows = connection.execute(select(*_BILL_BRIEF_COLUMNS).where(*where).order_by(*order)).fetchall()
+    return [_bill_brief(row) for row in rows]
 
 
 def _stages(row: Any) -> list[BillStage]:
@@ -2497,17 +2534,15 @@ def _member_questions(
     if loaded is None or counted is None:
         return None
     figure, measured = counted.questions, counted.measured
-    other = question_asker.alias("other")
-    joint = connection.execute(
-        select(func.count())
-        .select_from(question_asker)
-        .join(question, question.c.id == question_asker.c.question_id)
-        .where(
-            question_asker.c.member_id == member_id,
-            question.c.answer_date.in_(measured.days),
-            exists().where(other.c.question_id == question_asker.c.question_id, other.c.member_id != member_id),
-        )
-    ).scalar_one()
+    questions = _question_briefs(
+        connection,
+        question.c.id.in_(select(question_asker.c.question_id).where(question_asker.c.member_id == member_id)),
+        question.c.answer_date.desc(),
+        question.c.session.desc(),
+        _BY_TYPE,
+        question.c.number,
+    )
+    joint = sum(1 for q in questions if q.answer_date in measured.days and len(q.askers) > 1)
     average = snapshot.average
     source = _source(connection, questions_source(mpsno))
     return MemberQuestions(
@@ -2521,14 +2556,7 @@ def _member_questions(
             for n in measured.not_applicable
         ],
         house_average=_questions_average(average, figure.sittings) if figure.sittings else None,
-        questions=_question_briefs(
-            connection,
-            question.c.id.in_(select(question_asker.c.question_id).where(question_asker.c.member_id == member_id)),
-            question.c.answer_date.desc(),
-            question.c.session.desc(),
-            _BY_TYPE,
-            question.c.number,
-        ),
+        questions=questions,
         data_up_to=loaded.data_up_to,
         source=(
             Source(credit=CREDIT, url=QUESTIONS_PAGE, fetched_at=source.fetched_at) if source else loaded.source
