@@ -59,7 +59,7 @@ def test_disagreements_with_the_histories_and_offices_are_reported_and_the_lists
     engine: Engine, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="doge.loader"):
-        site = recorded(engine)
+        site = recorded(engine, fresh=True)
 
     reported = [r.getMessage() for r in caplog.records if r.funcName.startswith(("_check", "load_attendance"))]
     assert reported == [

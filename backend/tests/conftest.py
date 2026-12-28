@@ -253,11 +253,22 @@ def names(found: dict[str, Any]) -> list[str]:
     return [c["member"]["name"] for c in found["results"]]
 
 
-def recorded(engine: Engine, *edited: SavedResponse, questions: bool = False) -> Site:
+# Database states recorded() copies instead of reloading when no saved answer is edited.
+SESSIONS_MEMBERS_OFFICES = "sessions, members and offices"
+RECORDED = "recorded"
+RECORDED_WITH_QUESTIONS = "recorded with questions"
+
+
+def recorded(
+    engine: Engine, *edited: SavedResponse, questions: bool = False, fresh: bool = False
+) -> Site:
     """Every saved answer loaded at FETCHED, step by step as the loader runs them: the
     calendar and debate dates, the Member lists, the Offices and every Sitting's
     attendance list, and with `questions` every Member's list of Questions. Edited
-    copies of saved answers go in front, so they answer instead."""
+    copies of saved answers go in front, so they answer instead.
+
+    Pass `fresh=True` when a test reads the loader's log for loading attendance or
+    Questions; otherwise those states are copied from an earlier run."""
     site = Site(
         engine,
         *edited,
@@ -273,8 +284,23 @@ def recorded(engine: Engine, *edited: SavedResponse, questions: bool = False) ->
         load_sessions(engine, site.client(FETCHED))
         load_members_and_offices(engine, site)
 
+    def load_with_attendance() -> None:
+        start_from(engine, SESSIONS_MEMBERS_OFFICES, load_the_rest)
+        load_attendance(engine, site.client(FETCHED))
+
+    def load_with_questions() -> None:
+        start_from(engine, RECORDED, load_with_attendance)
+        load_questions(engine, site.client(FETCHED))
+
+    if not edited and not fresh:
+        if questions:
+            start_from(engine, RECORDED_WITH_QUESTIONS, load_with_questions)
+        else:
+            start_from(engine, RECORDED, load_with_attendance)
+        return site
+
     if all(ATTENDANCE_LIST in answer.url for answer in edited):
-        start_from(engine, "sessions, members and offices", load_the_rest)
+        start_from(engine, SESSIONS_MEMBERS_OFFICES, load_the_rest)
     else:
         load_the_rest()
     load_attendance(engine, site.client(FETCHED))
