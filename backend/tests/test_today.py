@@ -13,9 +13,11 @@ from datetime import date
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, delete, select
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, delete, event, select
 
 from doge import loader
+from doge.api import _sources, create_app
 from doge.db import day_papers_source, record_source, sitting_day
 from doge.loader import load_live_video, load_past_papers, load_papers, load_sessions
 from doge.sansad import SavedResponse, ShapeChanged
@@ -544,3 +546,33 @@ def test_an_answer_without_the_18th_lok_sabha_fails_loudly_and_keeps_the_calenda
         load_sessions(engine, site.client(at("2026-12-19 09:00")))
 
     assert site.get("/today", at("2026-12-19 09:00"))["next_sitting"]["date"] == "2026-12-21"
+
+
+def test_today_and_sitting_batch_record_source_lookups(engine: Engine) -> None:
+    site = calendar_loaded(engine)
+    load_live_video(engine, site.client(LOADED))
+    load_papers(engine, site.client(at("2026-12-21 09:15")))
+    load_papers(engine, site.client(at("2026-12-01 21:00")))
+
+    statements: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, parameters: Any, context: Any, executemany: Any) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with engine.connect() as connection:
+            assert _sources(connection, []) == {}
+        assert statements == []
+
+        response = TestClient(create_app(engine, at("2026-12-21 12:30"))).get("/today")
+        assert response.status_code == 200
+        assert sum("record_source" in s for s in statements) == 1
+
+        statements.clear()
+        response = TestClient(create_app(engine, LOADED)).get("/sittings/2026-12-01")
+        assert response.status_code == 200
+        # One batched IN (...) lookup for all exact keys, plus the questions/% prefix min() query.
+        assert sum("record_source" in s for s in statements) == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", record)

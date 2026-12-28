@@ -806,11 +806,17 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
         with engine.connect() as connection:
             found = classify(day, read_calendar(connection))
             sitting_today = found.state is DayState.SITTING_DAY
-            papers = _day_papers(connection, day) if sitting_today else None
-            video = _live_video(connection) if sitting_today else None
             coming = found.next_sitting_day
-            coming_papers = _day_papers(connection, coming.date) if coming else None
-            source = _source(connection, SITTING_DAYS)
+            record_types = [SITTING_DAYS]
+            if sitting_today:
+                record_types.extend([day_papers_source(day), uncorrected_debates_source(day), LIVE_VIDEO])
+            if coming:
+                record_types.extend([day_papers_source(coming.date), uncorrected_debates_source(coming.date)])
+            sources = _sources(connection, record_types)
+            papers = _day_papers(connection, day, sources) if sitting_today else None
+            video = _live_video(connection, sources) if sitting_today else None
+            coming_papers = _day_papers(connection, coming.date, sources) if coming else None
+            source = _source_from(sources.get(SITTING_DAYS))
         period, recess = found.period, found.recess
         return Today(
             date=day,
@@ -937,8 +943,19 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
             if row is None:
                 raise HTTPException(404, f"{date} is not a Sitting of the {LOK_SABHA}th Lok Sabha")
             period = next((p for p in _sitting_periods(connection, row.session) if _within(date, p)), None)
-            source = _source(connection, SITTING_DAYS)
-            debates_source = _debates_source(connection, [row.session])
+            sources = _sources(
+                connection,
+                [
+                    SITTING_DAYS,
+                    debate_dates_source(row.session),
+                    BILLS,
+                    attendance_source(date),
+                    day_papers_source(date),
+                    uncorrected_debates_source(date),
+                ],
+            )
+            source = _source_from(sources.get(SITTING_DAYS))
+            debates_source = _source_from(sources.get(debate_dates_source(row.session)), url=DEBATES_PAGE)
             # Only the Lok Sabha's own stages: a Bill introduced in it or passed by it that
             # day. The Rajya Sabha's stages and assent are on the Bill's page.
             moved = connection.execute(
@@ -958,10 +975,10 @@ def create_app(engine: Engine, clock: Clock) -> FastAPI:
                 )
                 for b in moved
             ]
-            bills_sources = _bills_sources(connection, [b.bill for b in bills])
-            day_attendance = _sitting_attendance(connection, date)
+            bills_sources = _bills_sources(connection, [b.bill for b in bills], sources)
+            day_attendance = _sitting_attendance(connection, date, sources)
             day_questions = _sitting_questions(connection, date)
-            papers = _day_papers(connection, date)
+            papers = _day_papers(connection, date, sources)
         return Sitting(
             date=date,
             session=row.session,
@@ -1368,16 +1385,18 @@ EXPECTED_PAPERS = (PaperKind.LIST_OF_BUSINESS, PaperKind.BULLETIN_1, PaperKind.B
 PAPER_ORDER = list(PaperKind)
 
 
-def _day_papers(connection: Connection, day: dt.date) -> DayPapers:
+def _day_papers(connection: Connection, day: dt.date, sources: Mapping[str, Any] | None = None) -> DayPapers:
     """A day's papers and uncorrected debates, as collected so far."""
     rows = connection.execute(select(day_paper).where(day_paper.c.date == day)).all()
+    if sources is None:
+        sources = _sources(connection, [day_papers_source(day), uncorrected_debates_source(day)])
     papers = sorted(
         (row for row in rows if row.kind != PaperKind.UNCORRECTED_DEBATE),
         key=lambda row: (PAPER_ORDER.index(PaperKind(row.kind)), int(row.part or 0)),
     )
     debates = [row for row in rows if row.kind == PaperKind.UNCORRECTED_DEBATE]
     full_day = next((row for row in debates if row.part == FULL_DAY), None)
-    debates_fetched = _source(connection, uncorrected_debates_source(day))
+    debates_fetched = sources.get(uncorrected_debates_source(day))
     hours = [
         (row, debate_hour(row.part))
         for row in sorted((row for row in debates if row.part != FULL_DAY), key=lambda row: in_sitting_order(row.part))
@@ -1390,10 +1409,8 @@ def _day_papers(connection: Connection, day: dt.date) -> DayPapers:
         waiting=[kind for kind in EXPECTED_PAPERS if kind not in {row.kind for row in papers}],
         uncorrected_debates=[DebateHour(starts=starts, ends=ends, **_published(row)) for row, (starts, ends) in hours],
         uncorrected_full_day=Published(**_published(full_day)) if full_day else None,
-        source=_source(connection, day_papers_source(day)),
-        uncorrected_debates_source=(
-            Source(credit=CREDIT, url=DEBATES_PAGE, fetched_at=debates_fetched.fetched_at) if debates_fetched else None
-        ),
+        source=_source_from(sources.get(day_papers_source(day))),
+        uncorrected_debates_source=_source_from(debates_fetched, url=DEBATES_PAGE),
         papers_page=LOK_SABHA_HOME,
     )
 
@@ -1406,10 +1423,10 @@ def _published(row: Any) -> dict[str, Any]:
     }
 
 
-def _live_video(connection: Connection) -> LiveVideo | None:
+def _live_video(connection: Connection, sources: Mapping[str, Any] | None = None) -> LiveVideo | None:
     """The Lok Sabha's live video, once its address is loaded."""
     url = connection.execute(select(live_video.c.url).where(live_video.c.house == House.LOK_SABHA)).scalar()
-    source = _source(connection, LIVE_VIDEO)
+    source = _source(connection, LIVE_VIDEO) if sources is None else _source_from(sources.get(LIVE_VIDEO))
     return LiveVideo(url=url, source=source) if url and source else None
 
 
@@ -1513,10 +1530,26 @@ def _first_snapshot() -> FromClause:
     )
 
 
+def _source_from(row: Any, url: str | None = None) -> Source | None:
+    return (
+        Source(credit=CREDIT, url=row.url if url is None else url, fetched_at=row.fetched_at.astimezone(IST))
+        if row is not None
+        else None
+    )
+
+
 def _source(connection: Connection, record_type: str) -> Source | None:
     """Where a kind of record was last loaded from, and when."""
     row = connection.execute(select(record_source).where(record_source.c.record_type == record_type)).first()
-    return Source(credit=CREDIT, url=row.url, fetched_at=row.fetched_at.astimezone(IST)) if row else None
+    return _source_from(row)
+
+
+def _sources(connection: Connection, record_types: Sequence[str]) -> dict[str, Any]:
+    """Where each kind of record was last loaded from, and when, by record_type."""
+    if not record_types:
+        return {}
+    rows = connection.execute(select(record_source).where(record_source.c.record_type.in_(record_types)))
+    return {row.record_type: row for row in rows}
 
 
 _PERSON_KEY = re.compile(r"(rs-)?(\d+)(?:-.*)?")
@@ -1864,9 +1897,12 @@ def _attendance_source(connection: Connection) -> tuple[dt.date | None, Source |
     return data_up_to, Source(credit=CREDIT, url=ATTENDANCE_PAGE, fetched_at=fetched_at.astimezone(IST))
 
 
-def _sitting_attendance(connection: Connection, day: dt.date) -> SittingAttendance | None:
+def _sitting_attendance(
+    connection: Connection, day: dt.date, sources: Mapping[str, Any] | None = None
+) -> SittingAttendance | None:
     """A Sitting's attendance list, with each Member's page, if it is loaded and published."""
-    source = _source(connection, attendance_source(day))
+    key = attendance_source(day)
+    source = _source(connection, key) if sources is None else _source_from(sources.get(key))
     rows = connection.execute(
         _in_this_house(
             select(attendance.c.code, member.c.slug, person.c.name, constituency.c.name.label("constituency"))
@@ -1891,11 +1927,13 @@ def _sitting_attendance(connection: Connection, day: dt.date) -> SittingAttendan
     )
 
 
-def _bills_sources(connection: Connection, bills: Sequence[BillBrief]) -> list[Source]:
+def _bills_sources(
+    connection: Connection, bills: Sequence[BillBrief], sources: Mapping[str, Any] | None = None
+) -> list[Source]:
     """Where a list of Bills comes from: the Bills list of each House whose Bills are in
     it, credited to its Secretariat, as fetched. A list with no Bills in it credits the
     Lok Sabha's, which was read to find none; nothing is credited before the Bills are loaded."""
-    loaded = _source(connection, BILLS)
+    loaded = _source(connection, BILLS) if sources is None else _source_from(sources.get(BILLS))
     if loaded is None:
         return []
     houses = {b.house for b in bills} or {House.LOK_SABHA}
