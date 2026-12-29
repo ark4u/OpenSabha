@@ -2651,3 +2651,20 @@ bill_passed_rajya_sabha,Lok Sabha Bill 164 of 2026,2026-12-28,2026-12-28T22:29:4
 bill_passed_rajya_sabha,Lok Sabha Bill 165 of 2026,2026-12-28,2026-12-28T22:29:40+05:30,https://sansad.in/api_rs/legislation/getBills?loksabha=&sessionNo=&billName=&house=&ministryName=&billType=&billCategory=&billStatus=&introductionDateFrom=&introductionDateTo=&passedInLsDateFrom=&passedInLsDateTo=&passedInRsDateFrom=&passedInRsDateTo=&page=1&size=25&locale=en&sortOn=billPassedInLSDate&sortBy=desc
 bill_passed_rajya_sabha,Rajya Sabha Bill C of 2026,2026-12-22,2026-12-28T22:29:40+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/PassedRajyaSabha/EE1228202663922PM.pdf?source=legislation
 bill_passed_rajya_sabha,Lok Sabha Bill 170 of 2026,2026-12-23,2026-12-28T22:29:40+05:30,https://sansad.in/api_rs/legislation/getBills?loksabha=&sessionNo=&billName=&house=&ministryName=&billType=&billCategory=&billStatus=&introductionDateFrom=&introductionDateTo=&passedInLsDateFrom=&passedInLsDateTo=&passedInRsDateFrom=&passedInRsDateTo=&page=1&size=25&locale=en&sortOn=billPassedInLSDate&sortBy=desc
+revised_list_of_business,2026-12-29,2026-12-29,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/c1008d15-27ae-4997-823d-c992119d7097?source=dsp2
+list_of_business,2026-12-30,2026-12-30,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/506ca4eb-2ad1-413c-83e6-80369f937363?source=dsp2
+bulletin_1,2026-12-28,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/api_ls/ppHome/DailyCalendar?month=12&year=2026&day=28&locale=en
+synopsis,2026-12-28,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/api_ls/ppHome/DailyCalendar?month=12&year=2026&day=28&locale=en
+uncorrected_debate,2026-12-28 5:00PM to 6:00PM,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/c4af9158-38ee-40ec-9da0-d741cdb191e0?source=dsp2
+uncorrected_debate,2026-12-28 6:00PM to 7:00PM,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/3fab4300-0f2b-48f9-b3e6-5938267ad951?source=dsp2
+uncorrected_debate,2026-12-28 7:00PM to 8:00PM,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/81c77dd0-b552-46b0-a1ec-b5d7632fa7a0?source=dsp2
+uncorrected_debate,2026-12-28 8:00PM to 9:00PM,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/34a75c16-db5e-4e87-ba46-666874b5a082?source=dsp2
+uncorrected_debate,2026-12-28 9:00PM to 10:00PM,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/0545908e-5c6b-4022-a6f5-ca185e630136?source=dsp2
+uncorrected_debate,2026-12-28 10:00PM to 11:00PM,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/dms/fetch/b458d18f-4c05-4de2-9aaf-e3004874ff14?source=dsp2
+bill_introduced,Lok Sabha Bill 183 of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/LSBillTexts/Asintroduced/AS INTRO12282026122647PM.pdf?source=legislation
+bill_introduced,Lok Sabha Bill 184 of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/LSBillTexts/Asintroduced/AS INTRO12282026123225PM.pdf?source=legislation
+bill_introduced,Lok Sabha Bill 185 of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/LSBillTexts/Asintroduced/AS INTRO12282026122929PM.pdf?source=legislation
+bill_introduced,Rajya Sabha Bill CIX of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/Asintroduced/trade-e1228202654639PM.pdf?source=legislation
+bill_introduced,Rajya Sabha Bill CVI of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/Asintroduced/ee1228202631852PM.pdf?source=legislation
+bill_introduced,Rajya Sabha Bill CVII of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/Asintroduced/GI-e1228202653741PM.pdf?source=legislation
+bill_introduced,Rajya Sabha Bill CVIII of 2026,2026-12-28,2026-12-29T06:32:16+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/Asintroduced/design-e1228202654041PM.pdf?source=legislation
