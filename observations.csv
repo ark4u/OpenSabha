@@ -3169,3 +3169,12 @@ answer_file,unstarred 1152,2026-12-29,2026-12-29T13:45:13+05:30,https://sansad.i
 question,unstarred 1151,2026-12-29,2026-12-29T13:45:13+05:30,https://sansad.in/api_ls/question/qetFilteredQuestionsAns?loksabhaNo=18&sessionNumber=9&pageNo=1&pageSize=500&locale=en&answerdate=29.12.2026
 answer_file,unstarred 1151,2026-12-29,2026-12-29T13:45:13+05:30,https://sansad.in/getFile/lsapps/loksabhaquestions/annex/189/AU1151_sug3YM.pdf?source=lsapps
 bill_passed_rajya_sabha,Rajya Sabha Bill CVI of 2026,2026-12-28,2026-12-29T13:45:13+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/PassedRajyaSabha/EEE1228202691726PM.pdf?source=legislation
+bulletin_2,2026-12-29,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/8979f985-a3e7-4e3a-9141-939fbb20fc74?source=dsp2
+papers_to_be_laid,2026-12-30,2026-12-30,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/6d325f29-43f3-42ba-9062-24de0cb40091?source=dsp2
+uncorrected_debate,2026-12-29 11:00AM to 12:00PM,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/0a5189df-3fe5-4c39-9451-0fd556ffec87?source=dsp2
+uncorrected_debate,2026-12-29 12:00PM to 1:00PM,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/ea89727f-f581-4dbb-ae62-fec1a138e837?source=dsp2
+uncorrected_debate,2026-12-29 1:00PM to 2:00PM,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/e4e73334-7ed5-456e-881c-1dca975ef873?source=dsp2
+uncorrected_debate,2026-12-29 2:00PM to 3:00PM,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/8c06ee64-6f3c-41bd-b35f-1f9b36b5df5c?source=dsp2
+uncorrected_debate,2026-12-29 3:00PM to 4:00PM,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/0d826154-c2e3-4d22-afde-64d5c4a1b814?source=dsp2
+bill_passed_rajya_sabha,Rajya Sabha Bill CVII of 2026,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/PassedRajyaSabha/ee1229202692717PM.pdf?source=legislation
+bill_passed_lok_sabha,Rajya Sabha Bill CI of 2026,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/api_rs/legislation/getBills?loksabha=&sessionNo=&billName=&house=&ministryName=&billType=&billCategory=&billStatus=&introductionDateFrom=&introductionDateTo=&passedInLsDateFrom=&passedInLsDateTo=&passedInRsDateFrom=&passedInRsDateTo=&page=1&size=25&locale=en&sortOn=billPassedInLSDate&sortBy=desc
