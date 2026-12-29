@@ -3178,3 +3178,6 @@ uncorrected_debate,2026-12-29 2:00PM to 3:00PM,2026-12-29,2026-12-29T22:08:50+05
 uncorrected_debate,2026-12-29 3:00PM to 4:00PM,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/dms/fetch/0d826154-c2e3-4d22-afde-64d5c4a1b814?source=dsp2
 bill_passed_rajya_sabha,Rajya Sabha Bill CVII of 2026,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/getFile/BillsTexts/RSBillTexts/PassedRajyaSabha/ee1229202692717PM.pdf?source=legislation
 bill_passed_lok_sabha,Rajya Sabha Bill CI of 2026,2026-12-29,2026-12-29T22:08:50+05:30,https://sansad.in/api_rs/legislation/getBills?loksabha=&sessionNo=&billName=&house=&ministryName=&billType=&billCategory=&billStatus=&introductionDateFrom=&introductionDateTo=&passedInLsDateFrom=&passedInLsDateTo=&passedInRsDateFrom=&passedInRsDateTo=&page=1&size=25&locale=en&sortOn=billPassedInLSDate&sortBy=desc
+revised_list_of_business,2026-12-30,2026-12-30,2026-12-30T03:59:23+05:30,https://sansad.in/getFile/dms/fetch/587af8b4-1684-4ce0-afdb-0b652519fbd3?source=dsp2
+bulletin_1,2026-12-29,2026-12-29,2026-12-30T03:59:23+05:30,https://sansad.in/api_ls/ppHome/DailyCalendar?month=12&year=2026&day=29&locale=en
+synopsis,2026-12-29,2026-12-29,2026-12-30T03:59:23+05:30,https://sansad.in/api_ls/ppHome/DailyCalendar?month=12&year=2026&day=29&locale=en
