@@ -3682,3 +3682,8 @@ question,unstarred 1382,2026-12-30,2026-12-30T16:06:33+05:30,https://sansad.in/a
 answer_file,unstarred 1382,2026-12-30,2026-12-30T16:06:33+05:30,https://sansad.in/getFile/lsapps/loksabhaquestions/annex/189/AU1382_01oZDH.pdf?source=lsapps
 question,unstarred 1381,2026-12-30,2026-12-30T16:06:33+05:30,https://sansad.in/api_ls/question/qetFilteredQuestionsAns?loksabhaNo=18&sessionNumber=9&pageNo=1&pageSize=500&locale=en&answerdate=30.12.2026
 answer_file,unstarred 1381,2026-12-30,2026-12-30T16:06:33+05:30,https://sansad.in/getFile/lsapps/loksabhaquestions/annex/189/AU1381_m5WAIY.pdf?source=lsapps
+bulletin_1,2026-12-30,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/getFile/dms/fetch/2e11ee9c-cb7d-429e-a657-1150354d5fd0?source=dsp2
+bulletin_2,2026-12-30,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/getFile/dms/fetch/ee8746d2-c3d1-476d-b67e-997078432f99?source=dsp2
+synopsis,2026-12-30,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/getFile/dms/fetch/1f6b2b65-7e4b-4744-bfef-838016b1f661?source=dsp2
+uncorrected_debate,2026-12-30 12:00PM to 1:00PM,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/getFile/dms/fetch/c2ad547f-f171-48ff-96c6-6da8798db7da?source=dsp2
+bill_passed_lok_sabha,Rajya Sabha Bill CVI of 2026,2026-12-29,2026-12-30T23:33:33+05:30,https://sansad.in/api_rs/legislation/getBills?loksabha=&sessionNo=&billName=&house=&ministryName=&billType=&billCategory=&billStatus=&introductionDateFrom=&introductionDateTo=&passedInLsDateFrom=&passedInLsDateTo=&passedInRsDateFrom=&passedInRsDateTo=&page=1&size=25&locale=en&sortOn=billIntroducedDate&sortBy=desc
