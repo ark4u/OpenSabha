@@ -3687,3 +3687,5 @@ bulletin_2,2026-12-30,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/get
 synopsis,2026-12-30,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/getFile/dms/fetch/1f6b2b65-7e4b-4744-bfef-838016b1f661?source=dsp2
 uncorrected_debate,2026-12-30 12:00PM to 1:00PM,2026-12-30,2026-12-30T23:33:33+05:30,https://sansad.in/getFile/dms/fetch/c2ad547f-f171-48ff-96c6-6da8798db7da?source=dsp2
 bill_passed_lok_sabha,Rajya Sabha Bill CVI of 2026,2026-12-29,2026-12-30T23:33:33+05:30,https://sansad.in/api_rs/legislation/getBills?loksabha=&sessionNo=&billName=&house=&ministryName=&billType=&billCategory=&billStatus=&introductionDateFrom=&introductionDateTo=&passedInLsDateFrom=&passedInLsDateTo=&passedInRsDateFrom=&passedInRsDateTo=&page=1&size=25&locale=en&sortOn=billIntroducedDate&sortBy=desc
+uncorrected_debate,2026-12-28 11:00PM to 12:00AM,2026-12-28,2026-12-31T05:02:40+05:30,https://sansad.in/getFile/dms/fetch/126f1e54-98ae-4bb8-a51a-1da817b78c24?source=dsp2
+uncorrected_debate,2026-12-28 12:00AM to 1:00AM,2026-12-28,2026-12-31T05:02:40+05:30,https://sansad.in/getFile/dms/fetch/ab316901-ef7c-459c-80c8-98af1f0899ca?source=dsp2
